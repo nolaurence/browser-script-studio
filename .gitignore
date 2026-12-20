@@ -5,5 +5,7 @@ __pycache__/
 venv/
 .env
 data/
+web/node_modules/
+app/static/
 .DS_Store
 Thumbs.db

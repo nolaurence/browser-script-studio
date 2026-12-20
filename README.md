@@ -56,17 +56,27 @@ steps:
 
 ```text
 browser-script-studio/
+├── web/                 # React 19 + TypeScript + Vite + Ant Design v5 前端源码
+│   └── src/
+│       ├── App.tsx
+│       └── components/  # YamlEditor / StepList / BrowserPane / ConfigModal / HelpModal
 ├── app/
 │   ├── main.py          # FastAPI 路由、WebSocket 事件流、noVNC HTTP/WS 透明反代
 │   ├── runner.py        # 持久浏览器多步执行引擎（单步/续跑/暂停/人工接管）
 │   ├── yaml_parser.py   # YAML 列表解析与 {{var}} 模板替换
 │   ├── llm_factory.py   # 多厂商 LangChain 模型工厂
-│   ├── storage.py       # 脚本库、模型配置与运行历史本地持久化
-│   └── static/
-│       └── index.html   # 单页暗色分栏工作台前端（零外部 CDN 依赖）
-├── Dockerfile
+│   └── storage.py       # 脚本库、模型配置与运行历史本地持久化
+├── Dockerfile           # 多阶段构建（前端 Vite 构建 + Python/Playwright/noVNC 运行时）
 ├── docker-compose.yml
 ├── supervisord.conf
 ├── requirements.txt
 └── .env.example
+```
+
+## 前端本地开发
+
+```bash
+cd web
+npm install
+npm run dev   # 默认代理 /api、/ws、/vnc 到 http://127.0.0.1:7788
 ```

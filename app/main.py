@@ -9,6 +9,7 @@ import httpx
 import websockets
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .llm_factory import DEFAULT_ENDPOINTS, DEFAULT_MODELS
@@ -32,6 +33,9 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 app = FastAPI(title="Browser Script Studio", version="1.0.0")
 runner = ScriptRunner()
+
+if (STATIC_DIR / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=str(STATIC_DIR / "assets")), name="assets")
 
 
 class ParseRequest(BaseModel):

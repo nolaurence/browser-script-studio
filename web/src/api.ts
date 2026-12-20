@@ -1,0 +1,23 @@
+export async function api<T = unknown>(url: string, opts: RequestInit = {}): Promise<T> {
+  const res = await fetch(url, {
+    headers: {
+      'Content-Type': 'application/json',
+      ...(opts.headers || {}),
+    },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = (data as { detail?: string; error?: string }).detail
+      || (data as { detail?: string; error?: string }).error
+      || `请求失败 (${res.status})`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+export function formatTime(ts?: number | null): string {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  return d.toTimeString().slice(0, 8);
+}
