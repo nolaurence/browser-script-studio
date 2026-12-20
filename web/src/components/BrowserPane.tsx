@@ -30,8 +30,7 @@ const { Text } = Typography;
 
 interface BrowserPaneProps {
   runner: RunnerState;
-  vncPassword: string;
-  vncUrl: string;
+  vncUrl: string | null;
   vncLoaded: boolean;
   vncFrameKey: number;
   historyRuns: RunRecord[];
@@ -160,7 +159,8 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
                     size="small"
                     type="text"
                     icon={<ExpandOutlined />}
-                    onClick={() => window.open(vncUrl, '_blank')}
+                    disabled={!vncUrl}
+                    onClick={() => vncUrl && window.open(vncUrl, '_blank', 'noopener,noreferrer')}
                   >
                     全屏
                   </Button>
@@ -183,7 +183,7 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
             )}
 
             <div className="vnc-frame-wrap">
-              <iframe key={vncFrameKey} src={vncLoaded ? vncUrl : 'about:blank'} title="Live Browser" />
+              <iframe key={vncFrameKey} src={vncLoaded && vncUrl ? vncUrl : 'about:blank'} title="Live Browser" />
               {!runner.browser_ready && !vncLoaded && (
                 <div className="vnc-overlay">
                   <Empty

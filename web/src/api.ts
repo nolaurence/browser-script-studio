@@ -16,6 +16,13 @@ export async function api<T = unknown>(url: string, opts: RequestInit = {}): Pro
   return data as T;
 }
 
+export function buildVncUrl(password?: string): string {
+  // noVNC resolves path relative to /vnc/vnc.html. Force same-origin even if a host was saved.
+  const viewer = '/vnc/vnc.html?autoconnect=true&resize=scale&reconnect=true&host=&path=/vnc/websockify';
+  // noVNC reads the fragment locally, so the password stays out of HTTP access logs.
+  return password ? `${viewer}#password=${encodeURIComponent(password)}` : viewer;
+}
+
 export function formatTime(ts?: number | null): string {
   if (!ts) return '';
   const d = new Date(ts * 1000);

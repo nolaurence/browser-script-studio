@@ -24,7 +24,7 @@ import {
   SettingOutlined,
   StopOutlined,
 } from '@ant-design/icons';
-import { api } from './api';
+import { api, buildVncUrl } from './api';
 import { BrowserPane } from './components/BrowserPane';
 import { ConfigModal } from './components/ConfigModal';
 import { HelpModal } from './components/HelpModal';
@@ -80,7 +80,7 @@ export default function App() {
     endpoints: {},
     models: {},
   });
-  const [vncPassword, setVncPassword] = useState('youvncpassword');
+  const [vncUrl, setVncUrl] = useState<string | null>(null);
   const [vncLoaded, setVncLoaded] = useState(false);
   const [vncFrameKey, setVncFrameKey] = useState(1);
 
@@ -91,17 +91,12 @@ export default function App() {
   const parseTimerRef = useRef<number | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
-  const vncUrl = useMemo(() => {
-    const pwd = encodeURIComponent(vncPassword || 'youvncpassword');
-    return `/vnc/vnc.html?autoconnect=true&resize=scale&reconnect=true&path=vnc/websockify&password=${pwd}`;
-  }, [vncPassword]);
-
   const loadConfig = useCallback(async () => {
     const data = await api<ConfigResponse>('/api/config');
     setConfig(data.config);
     setHasApiKey(data.has_api_key);
     setDefaults(data.defaults || { endpoints: {}, models: {} });
-    setVncPassword(data.vnc_password || 'youvncpassword');
+    setVncUrl(buildVncUrl(data.vnc_password));
   }, []);
 
   const parseYaml = useCallback(async (text: string, vars: Record<string, string>, name: string) => {
@@ -158,7 +153,10 @@ export default function App() {
 
   // Initial load + WebSocket subscription
   useEffect(() => {
-    loadConfig().catch((e) => message.error((e as Error).message));
+    loadConfig().catch((e) => {
+      setVncUrl(buildVncUrl());
+      message.error((e as Error).message);
+    });
     loadScripts().catch((e) => message.error((e as Error).message));
 
     let closed = false;
@@ -599,7 +597,6 @@ export default function App() {
           <Splitter.Panel defaultSize="54%" min="30%">
             <BrowserPane
               runner={runner}
-              vncPassword={vncPassword}
               vncUrl={vncUrl}
               vncLoaded={vncLoaded}
               vncFrameKey={vncFrameKey}
@@ -631,7 +628,7 @@ export default function App() {
               onReloadVnc={() => {
                 setVncLoaded(true);
                 setVncFrameKey((k) => k + 1);
-                message.info('已重新连接实时画面');
+                message.info('正在重新连接实时画面…');
               }}
               onNavigate={async (url) => {
                 try {
