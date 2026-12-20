@@ -1,0 +1,31 @@
+services:
+  browser-script-studio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: browser-script-studio
+    ports:
+      - "7788:7788"
+      - "6080:6080"
+      - "5901:5901"
+      - "9222:9222"
+    environment:
+      - DISPLAY=:99
+      - RESOLUTION=1440x900x24
+      - PLAYWRIGHT_BROWSERS_PATH=/ms-browsers
+      - ANONYMIZED_TELEMETRY=false
+      - VNC_PASSWORD=${VNC_PASSWORD:-youvncpassword}
+      - STUDIO_DATA_DIR=/app/data
+      - NOVNC_HTTP_BASE=http://127.0.0.1:6080
+      - NOVNC_WS_URL=ws://127.0.0.1:6080/websockify
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+    shm_size: "2gb"
+    cap_add:
+      - SYS_ADMIN
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7788/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
