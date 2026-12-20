@@ -78,7 +78,6 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
       cancelText="取消"
       confirmLoading={saving}
       width={540}
-      destroyOnClose={false}
     >
       <Form
         form={form}

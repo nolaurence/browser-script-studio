@@ -1,7 +1,9 @@
 import React, { useMemo, useRef } from 'react';
-import { Alert, Button, Space, Tooltip, Typography } from 'antd';
+import { Button, Tooltip, Typography } from 'antd';
 import {
+  CheckCircleOutlined,
   ClockCircleOutlined,
+  CloseCircleOutlined,
   DownloadOutlined,
   GlobalOutlined,
   PauseCircleOutlined,
@@ -16,6 +18,7 @@ interface YamlEditorProps {
   onSave: () => void;
   onExport: () => void;
   parseError: string | null;
+  parsing: boolean;
   stepsCount: number;
 }
 
@@ -32,6 +35,7 @@ export const YamlEditor: React.FC<YamlEditorProps> = ({
   onSave,
   onExport,
   parseError,
+  parsing,
   stepsCount,
 }) => {
   const gutterRef = useRef<HTMLDivElement>(null);
@@ -66,7 +70,8 @@ export const YamlEditor: React.FC<YamlEditorProps> = ({
   };
 
   const insertSnippet = (kind: keyof typeof SNIPPETS) => {
-    const isPlainList = value.trimStart().startsWith('-');
+    const firstLine = value.split('\n').find((line) => line.trim() && !line.trim().startsWith('#'));
+    const isPlainList = !firstLine || firstLine.trimStart().startsWith('-');
     const raw = SNIPPETS[kind];
     const snippet = isPlainList ? raw.replace('\n  -', '\n-') : raw;
     onChange(value.replace(/\s+$/, '') + snippet + '\n');
@@ -74,50 +79,41 @@ export const YamlEditor: React.FC<YamlEditorProps> = ({
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden' }}>
-      <div
-        style={{
-          padding: '6px 12px',
-          background: '#171b24',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 8,
-          flexWrap: 'wrap',
-        }}
-      >
-        <Space size={6} wrap>
-          <Text type="secondary" strong style={{ fontSize: 12 }}>
-            YAML 多步脚本
-          </Text>
-          <Button size="small" icon={<RobotOutlined />} onClick={() => insertSnippet('prompt')}>
-            Prompt
-          </Button>
-          <Button size="small" icon={<GlobalOutlined />} onClick={() => insertSnippet('goto')}>
-            打开网址
-          </Button>
-          <Button size="small" icon={<PauseCircleOutlined />} onClick={() => insertSnippet('pause')}>
-            人工接管
-          </Button>
-          <Button size="small" icon={<ClockCircleOutlined />} onClick={() => insertSnippet('wait')}>
-            等待
-          </Button>
-        </Space>
-
+    <section className="pane editor-pane" aria-label="YAML 编辑器">
+      <div className="toolbar editor-toolbar">
+        <Text strong>YAML</Text>
+        <Button type="text" size="small" icon={<RobotOutlined />} onClick={() => insertSnippet('prompt')}>
+          Prompt
+        </Button>
+        <Button type="text" size="small" icon={<GlobalOutlined />} onClick={() => insertSnippet('goto')}>
+          打开网址
+        </Button>
+        <Button type="text" size="small" icon={<PauseCircleOutlined />} onClick={() => insertSnippet('pause')}>
+          人工接管
+        </Button>
+        <Button type="text" size="small" icon={<ClockCircleOutlined />} onClick={() => insertSnippet('wait')}>
+          等待
+        </Button>
         <Tooltip title="导出为本地 .yaml 文件">
-          <Button size="small" type="text" icon={<DownloadOutlined />} onClick={onExport}>
-            导出 .yaml
-          </Button>
+          <Button
+            className="export-yaml"
+            size="small"
+            type="text"
+            aria-label="导出 YAML"
+            icon={<DownloadOutlined />}
+            onClick={onExport}
+          />
         </Tooltip>
       </div>
 
       <div className="yaml-editor-box">
-        <div className="yaml-line-numbers" ref={gutterRef}>
+        <div className="yaml-line-numbers" aria-hidden="true" ref={gutterRef}>
           {lineNumbers}
         </div>
         <textarea
           ref={textareaRef}
           className="yaml-textarea"
+          aria-label="YAML 脚本"
           spellCheck={false}
           value={value}
           onChange={(e) => onChange(e.target.value)}
@@ -127,20 +123,24 @@ export const YamlEditor: React.FC<YamlEditorProps> = ({
         />
       </div>
 
-      <div style={{ padding: '6px 10px', background: '#11141b' }}>
-        {parseError ? (
-          <Alert type="error" showIcon banner message={parseError} style={{ padding: '4px 10px', borderRadius: 6 }} />
+      <div className="editor-footer" role="status">
+        {parsing ? (
+          <Text type="secondary">正在解析…</Text>
+        ) : parseError ? (
+          <Text type="danger">
+            <CloseCircleOutlined /> {parseError}
+          </Text>
         ) : (
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0 2px' }}>
-            <Text type="success" style={{ fontSize: 12 }}>
-              ✓ 解析成功：共 {stepsCount} 个步骤
-            </Text>
-            <Text type="secondary" style={{ fontSize: 11.5 }}>
-              支持 Tab 缩进 · Ctrl+S 保存
-            </Text>
-          </div>
+          <Text type="success">
+            <CheckCircleOutlined /> 解析成功 · {stepsCount} 个步骤
+          </Text>
+        )}
+        {!parseError && (
+          <Text type="secondary" className="shortcuts">
+            Tab 缩进 · Ctrl+S 保存
+          </Text>
         )}
       </div>
-    </div>
+    </section>
   );
 };

@@ -68,6 +68,7 @@ export interface RunnerState {
   browser_ready: boolean;
   current_url: string;
   waiting_message: string;
+  verification_required: boolean;
   steps: StepItem[];
   logs: LogEntry[];
 }

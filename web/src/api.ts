@@ -8,12 +8,17 @@ export async function api<T = unknown>(url: string, opts: RequestInit = {}): Pro
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg = (data as { detail?: string; error?: string }).detail
-      || (data as { detail?: string; error?: string }).error
-      || `请求失败 (${res.status})`;
+    const msg =
+      (data as { detail?: string; error?: string }).detail ||
+      (data as { detail?: string; error?: string }).error ||
+      `请求失败 (${res.status})`;
     throw new Error(msg);
   }
   return data as T;
+}
+
+export function post<T = unknown>(url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  return api<T>(url, { method: 'POST', body: JSON.stringify(body), signal });
 }
 
 export function buildVncUrl(password?: string): string {

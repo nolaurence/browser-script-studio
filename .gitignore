@@ -6,6 +6,10 @@ venv/
 .env
 data/
 web/node_modules/
+web/src/.umi*/
+web/dist/
+web/.env.local
+web/.umirc.local.ts
 app/static/
 .DS_Store
 Thumbs.db

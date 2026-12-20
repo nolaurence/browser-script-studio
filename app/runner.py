@@ -1,33 +1,39 @@
-from __future__ import annotations
-
 import asyncio
 import json
 import time
 import traceback
 import uuid
 from typing import Any, Dict, List, Optional, Set
-from fastapi import WebSocket
 
-from browser_use import Agent, Browser, BrowserConfig
+from browser_use import ActionResult, Agent, Browser, BrowserConfig, Controller
 from browser_use.browser.context import BrowserContext, BrowserContextConfig
+from browser_use.controller.views import GoToUrlAction
+from fastapi import WebSocket
+from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError
 
 from .llm_factory import build_llm
-from .storage import load_config, save_run_record
+from .storage import DATA_DIR, load_config, save_run_record
+from .verification import ChallengeDetector
 from .yaml_parser import ParsedScript, ParsedStep, parse_yaml_script
 
 
 class ScriptRunner:
+    # Give automatic checks a moment to redirect before asking for human input.
+    verification_grace_seconds = 4.0
+
     def __init__(self) -> None:
         self._clients: Set[WebSocket] = set()
         self._browser: Optional[Browser] = None
         self._context: Optional[BrowserContext] = None
         self._browser_lock = asyncio.Lock()
+        self._cookies_file = DATA_DIR / "browser" / "cookies.json"
+        self._challenges = ChallengeDetector()
+        self._verification_page: Optional[Page] = None
 
         self._run_task: Optional[asyncio.Task] = None
         self._active_agent: Optional[Agent] = None
         self._stop_requested = False
         self._paused = False
-        self._waiting_human_message: str = ""
         self._resume_event = asyncio.Event()
         self._resume_event.set()
 
@@ -84,6 +90,7 @@ class ScriptRunner:
             "browser_ready": self.state["browser_ready"],
             "current_url": self.state["current_url"],
             "waiting_message": self.state["waiting_message"],
+            "verification_required": self._verification_page is not None,
             "steps": self.state["steps"],
             "logs": self.state["logs"][-120:],
         }
@@ -98,21 +105,24 @@ class ScriptRunner:
                         self.state["current_url"] = page.url or ""
                         return self._context
                 except Exception:
-                    await self._close_browser_unlocked()
+                    pass
+                await self._close_browser_unlocked()
 
             await self.emit_log("info", "正在启动 Chromium 浏览器会话...")
+            self._cookies_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # Injected contexts survive Agent.run(). Leave keep_alive off so that
+            # an explicit restart/shutdown actually closes Chromium and its driver.
             ctx_cfg = BrowserContextConfig(
                 window_width=1440,
                 window_height=900,
-                no_viewport=False,
-                disable_security=True,
+                no_viewport=True,
+                disable_security=False,
                 highlight_elements=True,
-                _force_keep_context_alive=True,
+                cookies_file=str(self._cookies_file),
             )
             browser_cfg = BrowserConfig(
                 headless=False,
-                disable_security=True,
-                _force_keep_browser_alive=True,
+                disable_security=False,
                 chrome_remote_debugging_port=9222,
                 extra_browser_args=[
                     "--no-sandbox",
@@ -124,8 +134,14 @@ class ScriptRunner:
                 new_context_config=ctx_cfg,
             )
             self._browser = Browser(config=browser_cfg)
-            self._context = await self._browser.new_context(config=ctx_cfg)
-            page = await self._context.get_current_page()
+            try:
+                self._context = await self._browser.new_context(config=ctx_cfg)
+                page = await self._context.get_current_page()
+                page.context.on("response", self._challenges.observe_response)
+            except Exception:
+                await self._close_browser_unlocked()
+                await self.broadcast_state()
+                raise
             self.state["browser_ready"] = True
             self.state["current_url"] = page.url if page else "about:blank"
             await self.emit_log("success", "Chromium 浏览器已就绪，可在右侧实时画面查看与操作")
@@ -148,27 +164,63 @@ class ScriptRunner:
         self.state["browser_ready"] = False
         self.state["current_url"] = ""
 
-    async def restart_browser(self) -> None:
+    async def shutdown(self) -> None:
         if self._run_task and not self._run_task.done():
             await self.stop()
             try:
                 await asyncio.wait_for(self._run_task, timeout=10)
-            except Exception:
+            except asyncio.TimeoutError:
                 pass
         async with self._browser_lock:
-            await self.emit_log("info", "正在重启 Chromium 浏览器（清空会话与 Cookie）...")
             await self._close_browser_unlocked()
+
+    async def _reset_browser(self, clear_session: bool) -> None:
+        async with self._browser_lock:
+            await self._close_browser_unlocked()
+            if clear_session:
+                self._cookies_file.unlink(missing_ok=True)
+            await self.emit_log("info", "已清空浏览器会话" if clear_session else "正在重启浏览器，保留已保存的 Cookie")
+            await self.broadcast_state()
+
+    async def restart_browser(self, clear_session: bool = False) -> None:
+        if self.state["status"] != "idle" or (self._run_task and not self._run_task.done()):
+            raise RuntimeError("任务执行期间无法重启浏览器，请先停止任务")
+        await self._reset_browser(clear_session)
         await self.ensure_browser()
 
+    async def _navigate(self, page: Page, url: str, timeout: int) -> None:
+        # A stalled verification script can prevent DOMContentLoaded indefinitely.
+        # Inspect the main document as soon as its response is committed.
+        await page.goto(url, wait_until="commit", timeout=timeout)
+        if not await self._challenges.is_challenge(page):
+            await page.wait_for_load_state("domcontentloaded", timeout=timeout)
+
+    def _agent_controller(self) -> Controller:
+        controller = Controller()
+
+        # Reuse the built-in action's name and schema. Browser Use 0.1.48
+        # inspects the concrete parameter types at runtime when dispatching it.
+        @controller.action("Navigate to URL in the current tab", param_model=GoToUrlAction)
+        async def go_to_url(params: GoToUrlAction, browser: BrowserContext) -> ActionResult:
+            page = await browser.get_current_page()
+            await self._navigate(page, params.url, timeout=30000)
+            return ActionResult(extracted_content=f"Navigated to {page.url}", include_in_memory=True)
+
+        return controller
+
     async def navigate_browser(self, url: str) -> str:
+        if self.state["status"] in ("running", "stopping"):
+            raise RuntimeError("请先暂停当前任务，再手动跳转")
         url = url.strip()
         if not url.startswith(("http://", "https://")):
             url = "https://" + url
         ctx = await self.ensure_browser()
         page = await ctx.get_current_page()
-        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        await self._navigate(page, url, timeout=30000)
         self.state["current_url"] = page.url or url
         await self.emit_log("info", f"浏览器已打开：{self.state['current_url']}")
+        if await self._challenges.is_challenge(page):
+            await self.emit_log("warn", "检测到 Cloudflare 验证，请直接在实时浏览器中完成验证，无需刷新页面。")
         await self.broadcast_state()
         return self.state["current_url"]
 
@@ -181,7 +233,7 @@ class ScriptRunner:
         script_name: str = "",
         reset_browser: bool = False,
     ) -> Dict[str, Any]:
-        if self._run_task and not self._run_task.done():
+        if self.state["status"] != "idle" or (self._run_task and not self._run_task.done()):
             raise RuntimeError("当前已有任务正在执行，请先停止或等待完成")
 
         parsed = parse_yaml_script(yaml_text, override_variables=variables, fallback_name=script_name or "未命名脚本")
@@ -205,7 +257,7 @@ class ScriptRunner:
         run_id = uuid.uuid4().hex[:12]
         self._stop_requested = False
         self._paused = False
-        self._waiting_human_message = ""
+        self._verification_page = None
         self._resume_event.set()
 
         step_states: List[Dict[str, Any]] = []
@@ -257,25 +309,29 @@ class ScriptRunner:
         self._resume_event.clear()
         self.state["status"] = "paused"
         self.state["waiting_message"] = message
-        if self._active_agent is not None:
-            try:
-                self._active_agent.pause()
-            except Exception:
-                pass
         await self.emit_log("warn", message, self.state.get("current_step"))
         await self.broadcast_state()
 
     async def resume(self) -> None:
         if self.state["status"] not in ("paused", "waiting_human"):
             return
+        page = self._verification_page
+        if page is not None:
+            try:
+                ready = await self._challenges.has_cleared(page, timeout=3000)
+            except Exception as exc:
+                raise RuntimeError("无法确认验证结果，请检查原标签页，或停止后重试") from exc
+            if not ready:
+                raise RuntimeError("Cloudflare 验证尚未完成或页面仍在加载，请等原标签页打开目标网页后再继续")
+            if page is not self._verification_page or self._stop_requested:
+                return
+            self.state["current_url"] = page.url
+            self._verification_page = None
+        if self.state["status"] == "waiting_human":
+            self.state["steps"][self.state["current_step"]]["status"] = "running"
         self._paused = False
         self.state["status"] = "running"
         self.state["waiting_message"] = ""
-        if self._active_agent is not None:
-            try:
-                self._active_agent.resume()
-            except Exception:
-                pass
         self._resume_event.set()
         await self.emit_log("info", "已恢复执行", self.state.get("current_step"))
         await self.broadcast_state()
@@ -285,6 +341,7 @@ class ScriptRunner:
             return
         self._stop_requested = True
         self._paused = False
+        self._verification_page = None
         self.state["status"] = "stopping"
         self.state["waiting_message"] = ""
         self._resume_event.set()
@@ -299,6 +356,38 @@ class ScriptRunner:
     async def _wait_if_paused(self) -> None:
         while self._paused and not self._stop_requested:
             await self._resume_event.wait()
+
+    async def _wait_for_human(self, message: str, page: Optional[Page] = None) -> None:
+        if self._stop_requested:
+            return
+        index = self.state["current_step"]
+        self._verification_page = page
+        self._paused = True
+        self._resume_event.clear()
+        self.state["steps"][index]["status"] = "waiting_human"
+        self.state["status"] = "waiting_human"
+        self.state["waiting_message"] = message
+        await self.emit_log("warn", message, index)
+        await self.broadcast_state()
+        await self._wait_if_paused()
+
+    async def _check_verification(self, page: Page) -> bool:
+        """Block this workflow on the current tab. Never click or reload a challenge."""
+        if self._stop_requested or not await self._challenges.is_challenge(page):
+            return False
+        self.state["current_url"] = page.url
+        await self.emit_log("info", "检测到 Cloudflare 安全验证，正在等待页面跳转…", self.state["current_step"])
+        await self.broadcast_state()
+        deadline = time.monotonic() + self.verification_grace_seconds
+        while not self._stop_requested and time.monotonic() < deadline:
+            await asyncio.sleep(0.25)
+            if await self._challenges.has_cleared(page, timeout=250):
+                self.state["current_url"] = page.url
+                return True
+        await self._wait_for_human("请在下方浏览器中完成 Cloudflare 验证，等目标网页打开后再继续。", page)
+        if not self._stop_requested and self._context:
+            await self._context.save_cookies()
+        return True
 
     async def _execute_workflow(
         self,
@@ -317,8 +406,7 @@ class ScriptRunner:
 
         try:
             if reset_browser:
-                async with self._browser_lock:
-                    await self._close_browser_unlocked()
+                await self._reset_browser(clear_session=True)
 
             ctx = await self.ensure_browser()
             mode_desc = (
@@ -332,9 +420,6 @@ class ScriptRunner:
                 await self._wait_if_paused()
                 if self._stop_requested:
                     overall_status = "stopped"
-                    for rest in range(idx, end_step + 1):
-                        if self.state["steps"][rest]["status"] == "pending":
-                            self.state["steps"][rest]["status"] = "stopped"
                     break
 
                 step = parsed.steps[idx]
@@ -362,6 +447,7 @@ class ScriptRunner:
                         completed_summaries=completed_summaries,
                         step_state=st,
                     )
+                    await self._wait_if_paused()
 
                     if self._stop_requested:
                         st["status"] = "stopped"
@@ -408,8 +494,15 @@ class ScriptRunner:
             await self.emit_log("error", f"执行异常：{exc}\n{traceback.format_exc(limit=3)}")
         finally:
             self._active_agent = None
+            self._verification_page = None
             self._paused = False
             self._resume_event.set()
+            if self._context is not None:
+                await self._context.save_cookies()
+            if overall_status == "stopped":
+                for step in self.state["steps"]:
+                    if step["status"] == "pending":
+                        step["status"] = "stopped"
             finished_at = time.time()
             self.state["status"] = "idle"
             self.state["current_step"] = None
@@ -446,12 +539,17 @@ class ScriptRunner:
     ) -> str:
         if step.kind == "goto":
             page = await ctx.get_current_page()
-            await page.goto(step.url, wait_until="domcontentloaded", timeout=45000)
-            try:
-                await page.wait_for_load_state("networkidle", timeout=5000)
-            except Exception:
-                pass
+            await self._navigate(page, step.url, timeout=45000)
+            if not await self._challenges.is_challenge(page):
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=2500)
+                except PlaywrightTimeoutError:
+                    pass
             step_state["actions_count"] = 1
+            await self._check_verification(page)
+            await self._wait_if_paused()
+            if self._stop_requested:
+                return "已手动停止"
             title = ""
             try:
                 title = await page.title()
@@ -470,23 +568,15 @@ class ScriptRunner:
             return f"已等待 {step.wait_seconds:g} 秒"
 
         if step.kind == "pause":
-            self._paused = True
-            self._resume_event.clear()
-            step_state["status"] = "waiting_human"
-            self.state["status"] = "waiting_human"
-            self.state["waiting_message"] = step.prompt
-            await self.emit_log("warn", f"⏸ 人工接管点：{step.prompt}", step.index)
-            await self.broadcast_state()
-            while self._paused and not self._stop_requested:
-                await self._resume_event.wait()
-            if not self._stop_requested:
-                step_state["status"] = "running"
-                self.state["status"] = "running"
-                self.state["waiting_message"] = ""
-                await self.broadcast_state()
+            await self._wait_for_human(step.prompt)
             return "人工接管已完成，已继续执行"
 
         # Default: AI prompt step powered by browser-use Agent sharing the persistent browser & context
+        # Agent construction itself can invoke the model to verify its API key.
+        await self._check_verification(await ctx.get_current_page())
+        await self._wait_if_paused()
+        if self._stop_requested:
+            return "已手动停止"
         step_use_vision = effective_use_vision if step.use_vision is None else step.use_vision
         tool_calling_method = cfg.get("tool_calling_method") or "auto"
         if tool_calling_method == "None":
@@ -495,12 +585,29 @@ class ScriptRunner:
         context_lines = [
             f"你正在执行一个多步浏览器脚本的第 {step.index + 1}/{total_steps} 步。",
             "请直接在当前浏览器标签页中接着完成本步骤的要求；完成后立即调用 done 返回清晰结果，不要关闭浏览器。",
+            "如遇人机验证，不要尝试点击、填写或刷新验证控件。人工接管后请重新检查当前页面。",
         ]
         if completed_summaries:
             context_lines.append("前序已完成步骤摘要：\n" + "\n".join(completed_summaries[-6:]))
         message_context = "\n\n".join(context_lines)
 
-        async def _on_agent_step(browser_state: Any, agent_output: Any, step_num: int) -> None:
+        async def _guard_step(_agent: Agent) -> None:
+            await self._wait_if_paused()
+            if not self._stop_requested:
+                await self._check_verification(await ctx.get_current_page())
+
+        async def _interrupt_stale_action() -> bool:
+            # browser-use 0.1.48 also checks this between actions in a batch.
+            # Discard actions based on a page that changed during intervention.
+            was_paused = self._paused
+            await self._wait_if_paused()
+            if self._stop_requested or was_paused:
+                return True
+            return await self._check_verification(await ctx.get_current_page())
+
+        async def _on_agent_step(browser_state: Any, agent_output: Any, _next_step: int) -> None:
+            # The callback receives the counter after Browser Use increments it.
+            step_num = len(step_state["thoughts"]) + 1
             step_state["actions_count"] = step_num
             url = getattr(browser_state, "url", "") or ""
             if url:
@@ -539,11 +646,13 @@ class ScriptRunner:
         agent = Agent(
             task=step.prompt,
             llm=llm,
+            controller=self._agent_controller(),
             browser=self._browser,
             browser_context=ctx,
             use_vision=step_use_vision,
             message_context=message_context,
             register_new_step_callback=_on_agent_step,
+            register_external_agent_status_raise_error_callback=_interrupt_stale_action,
             tool_calling_method=tool_calling_method,
             enable_memory=False,
             generate_gif=False,
@@ -551,39 +660,20 @@ class ScriptRunner:
         )
         self._active_agent = agent
         try:
-            history = await agent.run(max_steps=step.max_steps)
+            history = await agent.run(max_steps=step.max_steps, on_step_start=_guard_step, on_step_end=_guard_step)
         finally:
             self._active_agent = None
 
         if self._stop_requested:
             return "已手动停止"
 
-        final_res = ""
-        try:
-            final_res = history.final_result() or ""
-        except Exception:
-            pass
+        if not history.is_done():
+            errors = [error for error in history.errors() if error]
+            raise RuntimeError(errors[-1] if errors else "AI 未完成此步骤，请检查页面状态后重试")
+        final_res = history.final_result()
         if not final_res:
-            try:
-                extracted = [str(x) for x in (history.extracted_content() or []) if x]
-                if extracted:
-                    final_res = extracted[-1]
-            except Exception:
-                pass
-
-        errors = []
-        try:
-            errors = [str(e) for e in (history.errors() or []) if e]
-        except Exception:
-            pass
-
-        is_done = False
-        try:
-            is_done = bool(history.is_done())
-        except Exception:
-            pass
-
-        if not is_done and errors and not final_res:
-            raise RuntimeError(errors[-1])
+            final_res = next((text for text in reversed(history.extracted_content()) if text), "")
+        if history.is_successful() is False:
+            raise RuntimeError(final_res or "AI 报告此步骤未成功完成")
 
         return final_res or "步骤已执行完毕"

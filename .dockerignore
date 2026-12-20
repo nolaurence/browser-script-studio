@@ -1,0 +1,12 @@
+.git
+.venv
+venv
+.env
+data
+**/__pycache__
+app/static
+web/node_modules
+web/dist
+web/src/.umi*
+web/.env.local
+web/.umirc.local.ts

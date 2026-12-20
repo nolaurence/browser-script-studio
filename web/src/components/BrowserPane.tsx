@@ -1,328 +1,180 @@
-import React, { useEffect, useRef, useState } from 'react';
-import {
-  Alert,
-  Button,
-  Card,
-  Empty,
-  Input,
-  List,
-  Space,
-  Splitter,
-  Tabs,
-  Tag,
-  Tooltip,
-  Typography,
-} from 'antd';
+import { useEffect, useState } from 'react';
+import { Alert, App, Button, Dropdown, Input, Space, Splitter, Tooltip } from 'antd';
 import {
   ArrowRightOutlined,
   ClearOutlined,
-  CopyOutlined,
+  DownOutlined,
   ExpandOutlined,
   GlobalOutlined,
   PlayCircleOutlined,
   ReloadOutlined,
   SyncOutlined,
 } from '@ant-design/icons';
-import { formatTime } from '../api';
-import type { LogEntry, RunRecord, RunnerState, StepItem } from '../types';
-
-const { Text } = Typography;
+import { post } from '../api';
+import type { RunnerState } from '../types';
+import { RunOutput } from './RunOutput';
 
 interface BrowserPaneProps {
   runner: RunnerState;
   vncUrl: string | null;
-  vncLoaded: boolean;
-  vncFrameKey: number;
-  historyRuns: RunRecord[];
-  activeBottomTab: string;
-  onBottomTabChange: (tab: string) => void;
-  onStartBrowser: () => Promise<void>;
-  onRestartBrowser: () => Promise<void>;
-  onReloadVnc: () => void;
-  onNavigate: (url: string) => Promise<void>;
   onResume: () => void;
   onClearLogs: () => void;
-  onCopyResults: () => void;
-  onSelectHistoryRun: (run: RunRecord) => void;
 }
 
-export const BrowserPane: React.FC<BrowserPaneProps> = ({
-  runner,
-  vncUrl,
-  vncLoaded,
-  vncFrameKey,
-  historyRuns,
-  activeBottomTab,
-  onBottomTabChange,
-  onStartBrowser,
-  onRestartBrowser,
-  onReloadVnc,
-  onNavigate,
-  onResume,
-  onClearLogs,
-  onCopyResults,
-  onSelectHistoryRun,
-}) => {
-  const [urlInput, setUrlInput] = useState('');
-  const [startingBrowser, setStartingBrowser] = useState(false);
-  const [restartingBrowser, setRestartingBrowser] = useState(false);
-  const logsEndRef = useRef<HTMLDivElement>(null);
+type BrowserAction = 'start' | 'restart' | 'navigate' | 'reset';
+
+export function BrowserPane({ runner, vncUrl, onResume, onClearLogs }: BrowserPaneProps) {
+  const { message, modal } = App.useApp();
+  const [address, setAddress] = useState('');
+  const [action, setAction] = useState<BrowserAction>();
+  const [frameKey, setFrameKey] = useState(0);
+  const paused = runner.status === 'paused' || runner.status === 'waiting_human';
+  const busy = runner.status !== 'idle';
 
   useEffect(() => {
-    if (runner.current_url) {
-      setUrlInput(runner.current_url);
-    }
+    setAddress(runner.current_url === 'about:blank' ? '' : runner.current_url);
   }, [runner.current_url]);
 
-  useEffect(() => {
-    if (activeBottomTab === 'logs') {
-      logsEndRef.current?.scrollIntoView({ behavior: 'auto' });
-    }
-  }, [runner.logs.length, activeBottomTab]);
-
-  const isPaused = runner.status === 'paused' || runner.status === 'waiting_human';
-  const resultSteps: StepItem[] = (runner.steps || []).filter((s) => s.result || s.error);
-
-  const handleStart = async () => {
-    setStartingBrowser(true);
+  async function operate(next: BrowserAction) {
+    if (action || (next === 'navigate' && !address.trim())) return;
+    setAction(next);
     try {
-      await onStartBrowser();
+      const route = next === 'reset' ? 'restart' : next;
+      const data =
+        next === 'navigate' ? { url: address.trim() } : next === 'reset' ? { clear_session: true } : undefined;
+      const response = await post<{ current_url: string }>(`/api/browser/${route}`, data);
+      setAddress(response.current_url === 'about:blank' ? '' : response.current_url);
+      if (next === 'restart' || next === 'reset') {
+        message.success(next === 'reset' ? '已清空会话并重启浏览器' : '浏览器已重启');
+      }
+    } catch (error) {
+      message.error((error as Error).message);
     } finally {
-      setStartingBrowser(false);
+      setAction(undefined);
     }
-  };
+  }
 
-  const handleRestart = async () => {
-    setRestartingBrowser(true);
-    try {
-      await onRestartBrowser();
-    } finally {
-      setRestartingBrowser(false);
-    }
-  };
+  function confirmReset() {
+    modal.confirm({
+      title: '清空浏览器会话并重启？',
+      content: '这会删除保存的 Cookie，当前登录状态将丢失。',
+      okText: '清空并重启',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
+      onOk: () => operate('reset'),
+    });
+  }
 
-  const handleGo = () => {
-    if (!urlInput.trim()) return;
-    onNavigate(urlInput.trim());
-  };
-
+  const viewer = runner.browser_ready && vncUrl;
   return (
-    <div className="pane-right-col">
-      <Splitter layout="vertical" style={{ height: '100%' }}>
-        {/* Upper: Live Browser */}
+    <section className="pane browser-pane" aria-label="浏览器与运行输出">
+      <Splitter layout="vertical">
         <Splitter.Panel defaultSize="68%" min="35%">
-          <div style={{ display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden' }}>
-            <div
-              style={{
-                padding: '6px 10px',
-                background: '#11141b',
-                borderBottom: '1px solid #262c3a',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                flexShrink: 0,
-              }}
-            >
-              <Space.Compact style={{ flex: 1 }}>
+          <div className="pane">
+            <div className="toolbar main-toolbar browser-tools">
+              <Space.Compact className="grow">
                 <Input
-                  size="small"
-                  prefix={<GlobalOutlined style={{ color: '#6b7280' }} />}
-                  value={urlInput}
-                  onChange={(e) => setUrlInput(e.target.value)}
-                  onPressEnter={handleGo}
-                  placeholder="输入网址后回车，直接控制右侧浏览器跳转..."
-                  style={{ fontFamily: 'var(--mono)', fontSize: 12 }}
+                  aria-label="浏览器地址"
+                  prefix={<GlobalOutlined />}
+                  value={address}
+                  onChange={(e) => setAddress(e.target.value)}
+                  onPressEnter={() => operate('navigate')}
+                  placeholder="输入网址，按回车跳转"
+                  disabled={!!action || (busy && !paused)}
                 />
-                <Button size="small" icon={<ArrowRightOutlined />} onClick={handleGo}>
-                  跳转
-                </Button>
+                <Button
+                  icon={<ArrowRightOutlined />}
+                  aria-label="跳转"
+                  loading={action === 'navigate'}
+                  disabled={!address.trim() || !!action || (busy && !paused)}
+                  onClick={() => operate('navigate')}
+                />
               </Space.Compact>
-
-              <Space size={6}>
-                <Tooltip title="重启 Chromium 并清空 Cookie">
+              <Space.Compact>
+                <Tooltip title="重启浏览器，保留已保存的 Cookie">
                   <Button
-                    size="small"
-                    icon={<SyncOutlined spin={restartingBrowser} />}
-                    loading={restartingBrowser}
-                    onClick={handleRestart}
+                    icon={<SyncOutlined />}
+                    aria-label="重启浏览器"
+                    disabled={busy || !!action}
+                    loading={action === 'restart' || action === 'reset'}
+                    onClick={() => operate('restart')}
                   >
-                    重启浏览器
+                    <span className="action-label">重启浏览器</span>
                   </Button>
                 </Tooltip>
-                <Tooltip title="重新连接 noVNC 实时画面">
-                  <Button size="small" icon={<ReloadOutlined />} onClick={onReloadVnc}>
-                    刷新画面
-                  </Button>
-                </Tooltip>
-                <Tooltip title="新标签页全屏打开 noVNC">
-                  <Button
-                    size="small"
-                    type="text"
-                    icon={<ExpandOutlined />}
-                    disabled={!vncUrl}
-                    onClick={() => vncUrl && window.open(vncUrl, '_blank', 'noopener,noreferrer')}
-                  >
-                    全屏
-                  </Button>
-                </Tooltip>
-              </Space>
+                <Dropdown
+                  trigger={['click']}
+                  disabled={busy || !!action}
+                  menu={{
+                    items: [{ key: 'reset', label: '清空会话并重启', danger: true, icon: <ClearOutlined /> }],
+                    onClick: confirmReset,
+                  }}
+                >
+                  <Button disabled={busy || !!action} icon={<DownOutlined />} aria-label="更多会话操作" />
+                </Dropdown>
+              </Space.Compact>
+              <Tooltip title="重新连接实时画面，不影响当前页面">
+                <Button
+                  icon={<ReloadOutlined />}
+                  aria-label="刷新画面"
+                  disabled={!viewer}
+                  onClick={() => setFrameKey((key) => key + 1)}
+                >
+                  <span className="action-label">刷新画面</span>
+                </Button>
+              </Tooltip>
+              <Tooltip title="在新标签页打开实时画面">
+                <Button
+                  type="text"
+                  icon={<ExpandOutlined />}
+                  aria-label="全屏"
+                  disabled={!viewer}
+                  onClick={() => vncUrl && window.open(vncUrl, '_blank', 'noopener,noreferrer')}
+                />
+              </Tooltip>
             </div>
-
-            {isPaused && (
+            {paused && (
               <Alert
+                className="takeover"
                 type="warning"
                 banner
                 showIcon
-                message={runner.waiting_message || '已暂停，请直接在下方浏览器中操作完成后点击继续'}
+                message={runner.waiting_message || '请在下方浏览器中完成操作，然后继续。'}
                 action={
                   <Button size="small" type="primary" icon={<PlayCircleOutlined />} onClick={onResume}>
-                    我已操作完成，继续执行
+                    {runner.verification_required ? '验证完成，继续' : '继续执行'}
                   </Button>
                 }
               />
             )}
-
             <div className="vnc-frame-wrap">
-              <iframe key={vncFrameKey} src={vncLoaded && vncUrl ? vncUrl : 'about:blank'} title="Live Browser" />
-              {!runner.browser_ready && !vncLoaded && (
-                <div className="vnc-overlay">
-                  <Empty
-                    image={Empty.PRESENTED_IMAGE_SIMPLE}
-                    description={
-                      <Space direction="vertical" size={4}>
-                        <Text strong style={{ fontSize: 14 }}>
-                          实时浏览器会话尚未启动
-                        </Text>
-                        <Text type="secondary" style={{ fontSize: 12.5 }}>
-                          点击「运行全部」会自动启动 Chromium，也可以先点下方按钮打开空白浏览器提前手动登录。
-                        </Text>
-                      </Space>
-                    }
+              {viewer ? (
+                <iframe key={frameKey} src={viewer} title="实时浏览器" />
+              ) : (
+                <div className="browser-start">
+                  <div className="browser-symbol">
+                    <GlobalOutlined />
+                  </div>
+                  <strong>实时浏览器</strong>
+                  <p>运行脚本时自动启动，也可以先打开浏览器手动登录。</p>
+                  <Button
+                    type="primary"
+                    icon={<PlayCircleOutlined />}
+                    loading={action === 'start' || busy}
+                    disabled={!!action}
+                    onClick={() => operate('start')}
                   >
-                    <Button
-                      type="primary"
-                      icon={<GlobalOutlined />}
-                      loading={startingBrowser}
-                      onClick={handleStart}
-                    >
-                      启动实时浏览器
-                    </Button>
-                  </Empty>
+                    启动实时浏览器
+                  </Button>
                 </div>
               )}
             </div>
           </div>
         </Splitter.Panel>
-
-        {/* Lower: Logs / Results / History */}
-        <Splitter.Panel defaultSize="32%" min="18%">
-          <div style={{ display: 'flex', flexDirection: 'column', height: '100%', background: '#11141b' }}>
-            <Tabs
-              size="small"
-              activeKey={activeBottomTab}
-              onChange={onBottomTabChange}
-              tabBarStyle={{ padding: '0 12px', borderBottom: '1px solid #262c3a' }}
-              tabBarExtraContent={
-                <Space size={4}>
-                  <Button size="small" type="text" icon={<CopyOutlined />} onClick={onCopyResults}>
-                    复制结果
-                  </Button>
-                  <Button size="small" type="text" icon={<ClearOutlined />} onClick={onClearLogs}>
-                    清空日志
-                  </Button>
-                </Space>
-              }
-              items={[
-                { key: 'logs', label: `实时日志 (${runner.logs.length})` },
-                { key: 'results', label: `步骤结果汇总 (${resultSteps.length})` },
-                { key: 'history', label: '运行历史' },
-              ]}
-            />
-
-            <div style={{ flex: 1, overflowY: 'auto', padding: '8px 12px' }}>
-              {activeBottomTab === 'logs' && (
-                runner.logs.length ? (
-                  <div>
-                    {runner.logs.map((l: LogEntry, i: number) => (
-                      <div key={`${l.ts}-${i}`} className="log-line">
-                        <span className="log-ts">{formatTime(l.ts)}</span>
-                        <span className={`log-${l.level || 'info'}`}>{l.message}</span>
-                      </div>
-                    ))}
-                    <div ref={logsEndRef} />
-                  </div>
-                ) : (
-                  <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无日志，点击顶部「运行全部」开始执行脚本" />
-                )
-              )}
-
-              {activeBottomTab === 'results' && (
-                resultSteps.length ? (
-                  <Space direction="vertical" size={8} style={{ width: '100%' }}>
-                    {resultSteps.map((s) => (
-                      <Card
-                        key={s.index}
-                        size="small"
-                        title={`第 ${s.index + 1} 步 · ${s.title}`}
-                        extra={s.duration != null ? <Text type="secondary">{s.duration}s</Text> : null}
-                      >
-                        <pre className="code-pre">
-                          {s.error ? `失败：${s.error}` : s.result}
-                        </pre>
-                      </Card>
-                    ))}
-                  </Space>
-                ) : (
-                  <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="执行完成后，每一步的提取结果会汇总显示在这里" />
-                )
-              )}
-
-              {activeBottomTab === 'history' && (
-                historyRuns.length ? (
-                  <List
-                    size="small"
-                    dataSource={historyRuns}
-                    renderItem={(item) => (
-                      <List.Item
-                        style={{
-                          cursor: 'pointer',
-                          padding: '8px 10px',
-                          borderRadius: 6,
-                          marginBottom: 6,
-                          background: '#171b24',
-                          border: '1px solid #262c3a',
-                        }}
-                        onClick={() => onSelectHistoryRun(item)}
-                      >
-                        <Space>
-                          <Text strong>{item.script_name || '未命名脚本'}</Text>
-                          <Text type="secondary" style={{ fontSize: 12 }}>
-                            {formatTime(item.started_at)} · {item.duration || 0}s
-                          </Text>
-                        </Space>
-                        <Tag
-                          color={
-                            item.status === 'success'
-                              ? 'success'
-                              : item.status === 'failed'
-                                ? 'error'
-                                : 'default'
-                          }
-                          style={{ margin: 0 }}
-                        >
-                          {item.status}
-                        </Tag>
-                      </List.Item>
-                    )}
-                  />
-                ) : (
-                  <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无历史运行记录" />
-                )
-              )}
-            </div>
-          </div>
+        <Splitter.Panel min="17%">
+          <RunOutput runner={runner} onClearLogs={onClearLogs} />
         </Splitter.Panel>
       </Splitter>
-    </div>
+    </section>
   );
-};
+}

@@ -2,11 +2,10 @@
   "name": "browser-script-studio-web",
   "version": "1.0.0",
   "private": true,
-  "type": "module",
   "scripts": {
-    "dev": "vite",
-    "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit && vite build"
+    "dev": "umi dev",
+    "typecheck": "umi setup && tsc --noEmit",
+    "build": "npm run typecheck && umi build"
   },
   "dependencies": {
     "@ant-design/icons": "^5.6.1",
@@ -18,8 +17,12 @@
   "devDependencies": {
     "@types/react": "^19.0.12",
     "@types/react-dom": "^19.0.4",
-    "@vitejs/plugin-react": "^4.7.0",
     "typescript": "^5.8.2",
-    "vite": "^6.2.4"
+    "umi": "^4.7.47"
+  },
+  "overrides": {
+    "@umijs/renderer-react": {
+      "react-helmet-async": "3.2.0"
+    }
   }
 }

@@ -1,6 +1,6 @@
 # Browser Script Studio
 
-仿 Browserbase 工作台风格的 **YAML 多步脚本化浏览器自动化平台**，基于 `browser-use` + Playwright + FastAPI + 同源 noVNC 构建。
+使用 YAML 编排多步浏览器任务。前端采用 Umi 4、React 19、TypeScript 和 Ant Design 5，后端使用 FastAPI、Browser Use 和 Playwright，通过同源 noVNC 提供实时操作画面。
 
 ## 核心特性
 
@@ -11,6 +11,7 @@
   - 右侧：同屏内嵌实时浏览器画面（同源反代 noVNC，自动免密连接），支持随时暂停并在画面中直接手动登录/过验证码后继续。
   - 底部：WebSocket 实时流式日志、步骤结果汇总（一键复制）、运行历史记录。
 - **多厂商模型持久化配置**：内置 OpenAI / 兼容中转站、DeepSeek（自动关闭 Vision）、Anthropic Claude、Google Gemini、阿里百炼、硅基流动、Moonshot、Ollama、Azure OpenAI。
+- **深色和浅色模式**。两种模式都采用 Ant Design 默认主题色。首次打开跟随系统，点击右上角的太阳或月亮图标切换，偏好保存在当前浏览器，并在同源标签页间同步。切换不会重载编辑器或实时浏览器，远端网站保持自己的配色。
 
 ## 快速启动（Docker Compose）
 
@@ -27,6 +28,20 @@ docker compose up -d --build
 - **独立 noVNC（备用）**：`http://localhost:6080/vnc.html`（默认密码 `youvncpassword`）
 
 首次打开点击右上角 **「⚙ 模型配置」** 填写你的大模型 API Key 即可使用（配置和脚本均持久化保存在 `./data` 目录）。
+
+## 网站验证与浏览器会话
+
+脚本跳转和 AI 操作时，工作台检查主页面的 [Cloudflare 验证响应头](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/) 和验证页特征。普通网页里的嵌入式验证组件不会单独触发接管。
+
+1. 如果安全检查能自行完成，工作台最多等 4 秒，随后继续当前任务。
+2. 如果页面仍要求验证，任务进入「等待验证」。请在实时画面中手动完成验证，等目标页面打开后点击「验证完成，继续」。提前点击会保留暂停状态。等待期间可以停止任务。
+3. 如果遇到未自动识别的登录或验证页面，可以点击「暂停」手动操作，或在 YAML 中预设 `pause` 步骤。工作台不会代答验证码，也无法保证网站不再要求验证。
+
+同一实例的脚本共用浏览器上下文。**刷新画面**只重连 noVNC，**重启浏览器**会关闭标签页并从 `./data/browser/cookies.json` 恢复 Cookie。需要全新会话时，在重启按钮旁的菜单选择「清空会话并重启」，或开启「运行前重置浏览器」后运行全部。单步和续跑会沿用当前会话。
+
+Cookie 文件和模型配置包含敏感信息，请限制数据目录和工作台的访问权限，避免将服务端口直接暴露到公网。网站可能因为 Cookie 过期、网络变化或其他登录条件而再次要求验证。
+
+实现参考项目锁定版本的 [Browser Use 浏览器配置](https://github.com/browser-use/browser-use/blob/0.1.48/docs/customize/browser-settings.mdx)、[生命周期钩子](https://github.com/browser-use/browser-use/blob/0.1.48/docs/customize/hooks.mdx)、[自定义动作](https://github.com/browser-use/browser-use/blob/0.1.48/docs/customize/custom-functions.mdx) 和 [Agent 上下文复用](https://github.com/browser-use/browser-use/blob/0.1.48/docs/customize/agent-settings.mdx)。
 
 ## YAML 脚本写法
 
@@ -56,17 +71,24 @@ steps:
 
 ```text
 browser-script-studio/
-├── web/                 # React 19 + TypeScript + Vite + Ant Design v5 前端源码
+├── web/
+│   ├── .umirc.ts         # Umi 路由、开发代理和构建配置
 │   └── src/
-│       ├── App.tsx
-│       └── components/  # YamlEditor / StepList / BrowserPane / ConfigModal / HelpModal
+│       ├── layouts/      # 全局布局、Ant Design 主题和中文语言包
+│       ├── pages/Studio/ # 工作台路由页面
+│       ├── hooks/        # 脚本与 YAML 解析、模型配置、WebSocket 任务状态
+│       ├── components/   # 编辑器、步骤列表、浏览器、运行输出及弹窗
+│       ├── theme.ts      # 主题选择与本机偏好
+│       └── styles/       # 编辑器与实时浏览器样式
 ├── app/
 │   ├── main.py          # FastAPI 路由、WebSocket 事件流、noVNC HTTP/WS 透明反代
 │   ├── runner.py        # 持久浏览器多步执行引擎（单步/续跑/暂停/人工接管）
+│   ├── verification.py  # 主页面验证检测
 │   ├── yaml_parser.py   # YAML 列表解析与 {{var}} 模板替换
 │   ├── llm_factory.py   # 多厂商 LangChain 模型工厂
 │   └── storage.py       # 脚本库、模型配置与运行历史本地持久化
-├── Dockerfile           # 多阶段构建（前端 Vite 构建 + Python/Playwright/noVNC 运行时）
+├── tests/               # 离线 Chromium 集成测试
+├── Dockerfile           # 多阶段构建（Umi 构建 + Python/Playwright/noVNC 运行时）
 ├── docker-compose.yml
 ├── supervisord.conf
 ├── requirements.txt
@@ -77,6 +99,21 @@ browser-script-studio/
 
 ```bash
 cd web
-npm install
-npm run dev   # 默认代理 /api、/ws、/vnc 到 http://127.0.0.1:7788
+npm ci
+npm run dev   # 默认 http://localhost:8000，代理 /api、/ws、/vnc 到 127.0.0.1:7788
+npm run build # 生成 Umi 类型，执行 TypeScript 检查并输出到 ../app/static
 ```
+
+开发时先启动后端。生产环境由 FastAPI 在根路径提供 Umi 生成的首页，在 `/assets/` 提供带哈希的 JS、CSS 和异步资源。前端结构参考 [Ant Design 的 Umi 指南](https://ant.design/docs/react/use-with-umi-cn/) 和 [主题配置](https://ant.design/docs/react/customize-theme-cn/)。
+
+## 本地测试
+
+使用 Python 3.11，在仓库根目录激活虚拟环境并完成前端构建后运行
+
+```bash
+python -m pip install -r requirements.txt
+python -m playwright install chromium
+python -m unittest discover -s tests -v
+```
+
+测试使用临时数据目录、本地模拟站点和模型回复，无需提供真实 API Key。页面测试会启动临时 FastAPI 服务，检查工作台、WebSocket 和模拟 noVNC 的二进制消息转发。缺少前端构建产物时会跳过页面测试。

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -16,7 +17,6 @@ from .llm_factory import DEFAULT_ENDPOINTS, DEFAULT_MODELS
 from .runner import ScriptRunner
 from .storage import (
     delete_script,
-    get_script,
     init_storage,
     list_runs,
     list_scripts,
@@ -31,11 +31,22 @@ NOVNC_WS_URL = os.getenv("NOVNC_WS_URL", "ws://127.0.0.1:6080/websockify")
 VNC_PASSWORD = os.getenv("VNC_PASSWORD", "youvncpassword")
 STATIC_DIR = Path(__file__).parent / "static"
 
-app = FastAPI(title="Browser Script Studio", version="1.0.0")
 runner = ScriptRunner()
 
-if (STATIC_DIR / "assets").exists():
-    app.mount("/assets", StaticFiles(directory=str(STATIC_DIR / "assets")), name="assets")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_storage()
+    try:
+        yield
+    finally:
+        await runner.shutdown()
+
+
+app = FastAPI(title="Browser Script Studio", version="1.0.0", lifespan=lifespan)
+
+if STATIC_DIR.is_dir():
+    app.mount("/assets", StaticFiles(directory=str(STATIC_DIR)), name="assets")
 
 
 class ParseRequest(BaseModel):
@@ -63,6 +74,10 @@ class NavigateRequest(BaseModel):
     url: str
 
 
+class RestartRequest(BaseModel):
+    clear_session: bool = False
+
+
 class ConfigRequest(BaseModel):
     provider: str = "openai"
     model_name: str = "gpt-4o"
@@ -72,11 +87,6 @@ class ConfigRequest(BaseModel):
     use_vision: bool = True
     default_max_steps: int = 15
     tool_calling_method: str = "auto"
-
-
-@app.on_event("startup")
-async def _startup() -> None:
-    init_storage()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -179,7 +189,10 @@ async def api_pause() -> Dict[str, Any]:
 
 @app.post("/api/resume")
 async def api_resume() -> Dict[str, Any]:
-    await runner.resume()
+    try:
+        await runner.resume()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True}
 
 
@@ -196,8 +209,11 @@ async def api_browser_start() -> Dict[str, Any]:
 
 
 @app.post("/api/browser/restart")
-async def api_browser_restart() -> Dict[str, Any]:
-    await runner.restart_browser()
+async def api_browser_restart(req: Optional[RestartRequest] = None) -> Dict[str, Any]:
+    try:
+        await runner.restart_browser(clear_session=req.clear_session if req else False)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True, "current_url": runner.state["current_url"]}
 
 
@@ -266,11 +282,13 @@ async def proxy_vnc_ws(client_ws: WebSocket) -> None:
                     else:
                         await client_ws.send_text(data)
 
-            t1 = asyncio.create_task(client_to_upstream())
-            t2 = asyncio.create_task(upstream_to_client())
-            done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
-            for p in pending:
-                p.cancel()
+            relays = {asyncio.create_task(client_to_upstream()), asyncio.create_task(upstream_to_client())}
+            try:
+                await asyncio.wait(relays, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in relays:
+                    task.cancel()
+                await asyncio.gather(*relays, return_exceptions=True)
     except Exception:
         pass
     finally:
