@@ -17,7 +17,7 @@ export default function Studio() {
   const [resetBeforeRun, setResetBeforeRun] = useState(false);
   const canRun = connected && runner.status === 'idle' && !starting && !!scripts.parsed && !scripts.parsing;
   const engine = settings.config?.engine || 'browser_use';
-  const configReady = engine === 'jev' ? settings.hasJevApiKey : settings.hasApiKey;
+  const configReady = engine === 'jev' ? settings.hasJevApiKey && settings.hasApiKey : settings.hasApiKey;
 
   async function run(startStep = 0, endStep: number | null = null, reset = false) {
     try {

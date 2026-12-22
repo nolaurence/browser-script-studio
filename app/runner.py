@@ -1,24 +1,66 @@
 import asyncio
 import json
 import os
+import re
 import time
 import traceback
 import uuid
 from typing import Any, Dict, List, Optional, Set
+from urllib.parse import urlsplit
 
 from browser_use import ActionResult, Agent, Browser, BrowserConfig, Controller
 from browser_use.browser.context import BrowserContext, BrowserContextConfig
 from browser_use.controller.views import GoToUrlAction
 from fastapi import WebSocket
+from langchain_core.messages import HumanMessage, SystemMessage
 from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError
 
-from .llm_factory import build_llm
+from .llm_factory import DEFAULT_ENDPOINTS, DEFAULT_MODELS, build_llm
 from .storage import DATA_DIR, load_config, save_run_record
 from .verification import ChallengeDetector
 from .yaml_parser import ParsedScript, ParsedStep, parse_yaml_script
 
 
 CHROME_CDP_PORT = int(os.getenv("CHROME_CDP_PORT", "9222"))
+_JEV_OPEN_URL = re.compile(
+    r"^\s*(?:打开|访问|前往|跳转到|(?:open|visit|go\s+to|navigate\s+to)\s+)\s*"
+    r"""[<`"'“‘]?(https?://[^\s<>`"'“”‘’，。；！？、\x00-\x1f\x7f]+)""",
+    re.IGNORECASE,
+)
+
+
+def _jev_start_url(prompt: str) -> Optional[str]:
+    """Bootstrap only explicit, unambiguous navigation; a URL mention isn't a command."""
+    match = _JEV_OPEN_URL.match(prompt)
+    if not match or re.search(r"https?://", prompt[match.end():], re.IGNORECASE):
+        return None
+    url = match.group(1)
+    if "\\" in url:
+        return None
+    try:
+        address = urlsplit(url)
+        if address.hostname and address.username is None:
+            return url
+    except ValueError:
+        pass
+    return None
+
+
+def _llm_response_text(response: Any) -> str:
+    content = getattr(response, "content", response)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                value = block.get("text", block.get("content"))
+                if isinstance(value, str):
+                    parts.append(value)
+        return "\n".join(parts)
+    return str(content or "")
 
 
 class ScriptRunner:
@@ -547,6 +589,22 @@ class ScriptRunner:
     ) -> str:
         """Run one prompt step through Jev Ultrafast on the current tab."""
         page = await ctx.get_current_page()
+        start_url = _jev_start_url(step.prompt) if page.url == "about:blank" else None
+        if start_url:
+            # Jev only chooses among observed page actions. A blank tab has no
+            # action for opening an address, so Studio must open the entry page.
+            await self.emit_log("info", "当前标签页为空白页，先打开指令中指定的网址", step.index)
+            await self._navigate(page, start_url, timeout=45000)
+            self.state["current_url"] = page.url
+            step_state["actions_count"] = 1
+            step_state["thoughts"].append(
+                {"substep": 1, "url": page.url, "goal": "", "eval": "", "actions": ["打开起始网址"]}
+            )
+            await self.broadcast_state()
+        await self._check_verification(page)
+        await self._wait_if_paused()
+        if self._stop_requested:
+            return "已手动停止"
         target_id = await self._page_target_id(page)
         inputs = [
             {"value": str(value), "purpose": f"变量 {name}"}
@@ -572,8 +630,8 @@ class ScriptRunner:
             raise RuntimeError(reason)
 
         actions = result.get("actions") or []
-        step_state["actions_count"] = int(result.get("action_count") or len(actions))
-        for index, action in enumerate(actions, 1):
+        step_state["actions_count"] += int(result.get("action_count") or len(actions))
+        for index, action in enumerate(actions, len(step_state["thoughts"]) + 1):
             description = action.get("action") or action.get("kind") or ""
             step_state["thoughts"].append(
                 {
@@ -589,7 +647,7 @@ class ScriptRunner:
         if url_after:
             self.state["current_url"] = url_after
         text = (page_info.get("text") or "").strip()
-        return text[:1000] if text else f"Jev 已完成 {step_state['actions_count']} 个动作"
+        return text[:1000] if text else f"本步已完成 {step_state['actions_count']} 个动作"
 
     def _jev_run_task(
         self,
@@ -603,7 +661,28 @@ class ScriptRunner:
         # Import lazily: browser-harness reads BU_NAME at import time.
         from .jev_ultrafast.runner import run_task
 
-        return run_task(None, goal, target_id=target_id, inputs=inputs, max_actions=max_actions)
+        text_llm: Any = None
+
+        def generate_text(system_prompt: str, user_prompt: str) -> str:
+            nonlocal text_llm
+            if text_llm is None:
+                try:
+                    text_llm, _ = build_llm(cfg)
+                except ValueError as exc:
+                    raise ValueError(f"Jev Ultrafast 需要配置文本模型：{exc}") from exc
+            response = text_llm.invoke(
+                [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
+            )
+            return _llm_response_text(response)
+
+        return run_task(
+            None,
+            goal,
+            target_id=target_id,
+            inputs=inputs,
+            max_actions=max_actions,
+            text_model=generate_text,
+        )
 
     def _configure_jev_env(self, cfg: Dict[str, Any]) -> None:
         # browser-harness resolves the DevTools WebSocket from this HTTP endpoint
@@ -614,6 +693,14 @@ class ScriptRunner:
         os.environ["BH_TAB_MARKER"] = "0"
         os.environ["TYPESAFE_API_KEY"] = (cfg.get("jev_api_key") or "").strip()
         os.environ["TYPESAFE_MODEL"] = (cfg.get("jev_model") or "jev-latest").strip()
+        provider = (cfg.get("provider") or "openai").strip().lower()
+        os.environ["TEXT_MODEL_API_KEY"] = (cfg.get("api_key") or "").strip()
+        os.environ["TEXT_MODEL_BASE_URL"] = (
+            cfg.get("base_url") or DEFAULT_ENDPOINTS.get(provider, "")
+        ).strip()
+        os.environ["TEXT_MODEL"] = (
+            cfg.get("model_name") or DEFAULT_MODELS.get(provider, "gpt-4o")
+        ).strip()
 
     async def _page_target_id(self, page: Page) -> str:
         session = await page.context.new_cdp_session(page)

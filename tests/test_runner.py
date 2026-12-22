@@ -11,7 +11,20 @@ from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from playwright.async_api import Route
 
 from tests.helpers import headless_config
-from app.runner import ScriptRunner
+from app.runner import ScriptRunner, _jev_start_url
+
+
+class JevStartUrlTests(unittest.TestCase):
+    def test_non_navigation_prompts_do_not_pick_a_start_url(self):
+        for goal in (
+            "不要打开 https://studio.test/",
+            "搜索 https://studio.test/ 相关信息",
+            "打开 https://studio.test/ 或 https://other.test/",
+            "打开 file:///tmp/example.html",
+            "打开 https:///missing-host",
+        ):
+            with self.subTest(goal=goal):
+                self.assertIsNone(_jev_start_url(goal))
 
 
 async def wait_for_status(runner, status):
@@ -228,6 +241,40 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.runner.stop()
         self.assertEqual((await self.finish())[0]["status"], "stopped")
         agent.assert_not_called()
+
+    async def test_jev_opens_explicit_url_from_blank_before_checking_the_page(self):
+        self.assertEqual(self.page.url, "about:blank")
+        self.enterContext(patch("app.runner.load_config", return_value={"engine": "jev", "jev_api_key": "test"}))
+        goal = "打开 https://studio.test/target?lang=zh#intro 并确认页面正常加载"
+        target_id = await self.runner._page_target_id(self.page)
+        pages_seen = []
+
+        def run_jev(_cfg, current_target_id, _goal, _inputs, _max_actions):
+            pages_seen.append((current_target_id, tuple(self.visits)))
+            return {"status": "done", "page": {"text": "Ready"}}
+
+        jev = self.enterContext(patch.object(self.runner, "_jev_run_task", side_effect=run_jev))
+        await self.runner.start_run(f"- {goal}\n- 检查当前页面是否包含帮助链接 https://studio.test/help")
+        steps = await self.finish()
+
+        self.assertEqual([s["status"] for s in steps], ["success", "success"])
+        self.assertEqual([s["actions_count"] for s in steps], [1, 0])
+        self.assertEqual(steps[0]["result"], "Ready")
+        self.assertEqual(steps[0]["url_after"], "https://studio.test/target?lang=zh#intro")
+        self.assertEqual(pages_seen, [(target_id, ("https://studio.test/target?lang=zh",))] * 2)
+        self.assertEqual(jev.call_args_list[0].args[2], goal)
+
+    async def test_jev_opening_prompt_waits_for_human_verification_before_handoff(self):
+        self.enterContext(patch("app.runner.load_config", return_value={"engine": "jev", "jev_api_key": "test"}))
+        jev = self.enterContext(patch.object(self.runner, "_jev_run_task", return_value={"status": "done"}))
+        await self.runner.start_run("- Visit https://studio.test/check and inspect the page")
+        await wait_for_status(self.runner, "waiting_human")
+        jev.assert_not_called()
+        await self.page.goto("https://studio.test/target")
+        await self.runner.resume()
+
+        self.assertEqual((await self.finish())[0]["status"], "success")
+        jev.assert_called_once()
 
     async def test_restart_persists_cookies_and_explicit_reset_clears_them(self):
         await self.page.context.add_cookies(

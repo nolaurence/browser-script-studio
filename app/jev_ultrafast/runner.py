@@ -20,12 +20,14 @@ def compact_page(page, limit=6000):
     }
 
 
-def run_task(url, goal, *, target_id=None, inputs=None, show=False, max_actions=200):
+def run_task(url, goal, *, target_id=None, inputs=None, show=False, max_actions=200, text_model=None):
     if not isinstance(goal, str) or not 0 < len(goal.strip()) <= 10000:
         raise ValueError("Supply a goal of 1–10000 characters")
     inputs = [] if inputs is None else inputs
     if not isinstance(inputs, list) or any(not isinstance(i, dict) or set(i) != {"value", "purpose"} for i in inputs):
         raise ValueError("inputs must be a list of objects with value and purpose")
+    if text_model is not None and not callable(text_model):
+        raise ValueError("text_model must be callable")
     workflow = Workflow({"input_candidates": [{"id": f"input{i}", **v} for i, v in enumerate(inputs)]})
     if url is not None:
         valid_url(url)
@@ -59,7 +61,7 @@ def run_task(url, goal, *, target_id=None, inputs=None, show=False, max_actions=
 
     try:
         browser = metrics.call("browser_setup", Browser, url, target_id=target_id)
-        agent = Agent(url, goal, browser=browser, metrics=metrics, max_steps=max_actions)
+        agent = Agent(url, goal, browser=browser, metrics=metrics, max_steps=max_actions, text_model=text_model)
         agent.workflow = workflow
         agent.observed = observed
         observed(agent.state["page"])

@@ -1,5 +1,6 @@
-"""Jev chooses actions and supplied literals; it is the only model called by this runtime."""
+"""Jev chooses actions and supplied literals; an optional text model writes missing field values."""
 
+import json
 import math
 import os
 import time
@@ -9,18 +10,18 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import httpx
 
 from .metrics import ACTIVE_METRICS, numeric_usage
-from .questions import NEXT_ACTION, PREPARED_TARGET, TARGET
+from .questions import NEXT_ACTION, PREPARED_TARGET, TARGET, TEXT_VALUE
 from .workflow import Workflow
 
 CLIENT = httpx.Client(http2=True, timeout=25)
 
 
-def post_json(url, key, body):
+def post_json(url, key, body, *, provider="jev"):
     for attempt in range(3):
         metrics = ACTIVE_METRICS.get()
         with metrics.span("model_http") if metrics else nullcontext({}) as record:
             record.update(
-                provider="jev",
+                provider=provider,
                 model=body.get("model"),
                 usage=None,
             )
@@ -129,7 +130,7 @@ def choose(state, goal, history):
         targets["TYPE_TEXT"] = workflow.fill_targets(state, targets["TYPE_TEXT"])
     labels = {
         "CLICK": "Click an element, button, menu option, autocomplete suggestion, or calendar day.",
-        "TYPE_TEXT": "Select a field and a supplied literal to fill, or NONE if the needed value is missing.",
+        "TYPE_TEXT": "Select a field and a supplied literal to fill, or NONE to let the text model generate it.",
         "SELECT": "Select an observed dropdown value.",
         "SWITCH_TAB": "Return to a previously opened task tab; keep the current tab open.",
     }
@@ -224,3 +225,100 @@ def choose(state, goal, history):
         "latency_ms": round((time.perf_counter() - started) * 1000),
         "request": body,
     }
+
+
+def field_context(goal, action, page, history):
+    return {
+        "goal": goal,
+        "field": {k: action.get(k) for k in ("label", "role", "value")},
+        "page": {"title": page.get("title", ""), "text": (page.get("text") or "")[:6000]},
+        "recent_actions": [
+            {k: h.get(k) for k in ("operation", "kind", "action", "text")}
+            for h in history[-6:]
+        ],
+    }
+
+
+def parse_field_text(raw):
+    if isinstance(raw, dict):
+        output = raw
+    else:
+        if not isinstance(raw, str):
+            raise ValueError()
+        text = raw.strip()
+        if text.startswith("```"):
+            lines = text.splitlines()
+            if lines and lines[0].startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip() == "```":
+                lines = lines[:-1]
+            text = "\n".join(lines).strip()
+        try:
+            output = json.loads(text)
+        except json.JSONDecodeError:
+            start, end = text.find("{"), text.rfind("}")
+            if start < 0 or end <= start:
+                raise ValueError() from None
+            output = json.loads(text[start : end + 1])
+    if not isinstance(output, dict) or set(output) != {"text"}:
+        raise ValueError()
+    value = output["text"]
+    if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > 2000):
+        raise ValueError()
+    return value
+
+
+def field_text(context, generate=None):
+    """Generate one field value from the task context using the configured text model."""
+    started = time.perf_counter()
+    metrics = ACTIVE_METRICS.get()
+    helper = {"model": None, "latency_ms": 0, "usage": {}}
+    span = metrics.span("text_model") if metrics else nullcontext({})
+    with span as record:
+        record.update(provider="text_model", model=None, usage=None)
+        if generate is not None:
+            raw = generate(TEXT_VALUE, json.dumps(context, ensure_ascii=False))
+        else:
+            key = os.environ.get("TEXT_MODEL_API_KEY", "").strip()
+            if not key:
+                raise ValueError("Jev Ultrafast 需要配置文本模型 API Key；请先在模型配置中填写文本模型")
+            base = os.environ.get("TEXT_MODEL_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
+            model = os.environ.get("TEXT_MODEL", "deepseek-chat")
+            reasoning = (
+                {"thinking": {"type": "disabled"}}
+                if "api.deepseek.com/" in base
+                else {"reasoning": {"effort": "low"}}
+            )
+            if os.environ.get("TEXT_MODEL_REASONING") == "none":
+                reasoning = {"reasoning": {"enabled": False}}
+            record["model"] = model
+            result = post_json(
+                base + "/chat/completions",
+                key,
+                {
+                    "model": model,
+                    "max_tokens": 1024,
+                    "response_format": {"type": "json_object"},
+                    **reasoning,
+                    "messages": [
+                        {"role": "system", "content": TEXT_VALUE},
+                        {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
+                    ],
+                },
+                provider="text_model",
+            )
+            try:
+                raw = result["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError):
+                raise ValueError("文本模型未返回有效的字段内容，未执行输入") from None
+            helper = {
+                "model": model,
+                "latency_ms": round((time.perf_counter() - started) * 1000),
+                "usage": numeric_usage(result.get("usage")) or {},
+            }
+    try:
+        value = parse_field_text(raw)
+    except (ValueError, TypeError, json.JSONDecodeError):
+        raise ValueError("文本模型未返回有效的字段内容，未执行输入") from None
+    helper["latency_ms"] = helper.get("latency_ms") or round((time.perf_counter() - started) * 1000)
+    return value, helper

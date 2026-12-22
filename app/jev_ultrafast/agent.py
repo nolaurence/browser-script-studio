@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .browser import Browser, StalePage
 from .metrics import Metrics
-from .model import action_space, choose, operation_history
+from .model import action_space, choose, field_context, field_text, operation_history
 from .questions import MAX_STEPS
 from .repetition import RepetitionGuard
 from .workflow import Workflow
@@ -14,7 +14,16 @@ from .workflow import Workflow
 
 class Agent:
     def __init__(
-        self, url, goals, *, record_dir=None, screenshots=False, browser=None, metrics=None, max_steps=MAX_STEPS
+        self,
+        url,
+        goals,
+        *,
+        record_dir=None,
+        screenshots=False,
+        browser=None,
+        metrics=None,
+        max_steps=MAX_STEPS,
+        text_model=None,
     ):
         task = goals.strip() if isinstance(goals, str) else "\n".join(goals).strip()
         if not task:
@@ -23,6 +32,8 @@ class Agent:
         self.max_steps = max_steps
         self.metrics = metrics or Metrics()
         self.workflow = Workflow()
+        self.text_model = text_model
+        self.pending_text = None
         self.repetition_guard = RepetitionGuard()
         self.task_history_start = 0
         self.browser = browser or Browser(url)
@@ -43,6 +54,7 @@ class Agent:
             plan=plan,
             plan_index=0,
             decisions=[],
+            text_calls=[],
             elapsed_ms=0,
             started_at=None,
             record=bool(self.record_dir),
@@ -63,6 +75,49 @@ class Agent:
         if getattr(self, "observed", None):
             self.observed(page)
         return page
+
+    def _resolve_fill_text(self, action, page, decision):
+        text = self.workflow.exact_input(page, action)
+        if text is not None:
+            self.metrics.counters["exact_input_uses"] += 1
+            return text, "exact_binding", None
+        input_id = decision.get("input_id")
+        if input_id and input_id != "NONE":
+            try:
+                text = self.workflow.candidate_input(page, input_id)
+            except ValueError:
+                pass
+            else:
+                self.metrics.counters["prepared_input_uses"] += 1
+                return text, "prepared_candidate", None
+        context = field_context(self.state["goal"], action, page, self.state["history"])
+        if self.pending_text and self.pending_text[0] == context:
+            _, text, helper = self.pending_text
+        else:
+            try:
+                text, helper = field_text(context, self.text_model)
+            except ValueError as error:
+                self.state["input_request"] = {
+                    "label": action["label"],
+                    "url": page["url"],
+                    "reason": str(error),
+                }
+                raise
+            if text is None:
+                self.pending_text = None
+                reason = "文本模型未能确定该字段需要填写的内容"
+                self.state["input_request"] = {
+                    "label": action["label"],
+                    "url": page["url"],
+                    "reason": reason,
+                }
+                raise ValueError(reason + "，未执行输入")
+            self.pending_text = (context, text, helper)
+            self.state.setdefault("text_calls", []).append(
+                {**(helper or {}), "field": action["label"], "value": text}
+            )
+        self.metrics.counters["text_model_uses"] += 1
+        return text, "text_model", helper
 
     def command(self, name, body=None):
         body = body or {}
@@ -123,31 +178,17 @@ class Agent:
             if len(state["history"]) >= self.max_steps:
                 state["status"] = "blocked"
                 raise RuntimeError(f"Reached the whole-call limit of {self.max_steps} actions")
-            text, text_source = None, None
+            text, text_source, text_helper = None, None, None
             state["input_request"] = None
             if action["kind"] == "fill":
                 if not state["browser"].fresh(page):
                     raise StalePage("Page changed before filling. Choose again.")
-                text = self.workflow.exact_input(page, action)
-                if text is not None:
-                    self.metrics.counters["exact_input_uses"] += 1
-                    text_source = "exact_binding"
-                else:
-                    try:
-                        text = self.workflow.candidate_input(page, decision.get("input_id"))
-                    except ValueError:
-                        state["input_request"] = {
-                            "label": action["label"],
-                            "url": page["url"],
-                            "reason": "No supplied text fits this field; Codex must provide a candidate",
-                        }
-                        raise
-                    text_source = "prepared_candidate"
-                    self.metrics.counters["prepared_input_uses"] += 1
-            # Execute only a selected supplied literal; never generate or infer field text here.
+                text, text_source, text_helper = self._resolve_fill_text(action, page, decision)
+            # Prefer supplied literals; only call the text model when no supplied value fits.
             self.metrics.call(
                 "wait" if action["kind"] == "wait" else "execute", state["browser"].act, action, page, text=text
             )
+            self.pending_text = None
             state["elapsed_ms"] = round((time.perf_counter() - state["started_at"]) * 1000)
             # Record execution before observing. A stale post-action observation must not erase the action.
             state["history"].append(
@@ -162,6 +203,8 @@ class Agent:
                     "latency_ms": decision["latency_ms"],
                     "text": text,
                     "text_source": text_source,
+                    "text_helper": (text_helper or {}).get("model"),
+                    "text_latency_ms": (text_helper or {}).get("latency_ms", 0),
                     "input_id": decision.get("input_id") if text_source == "prepared_candidate" else None,
                     "operation": decision["operation"],
                     "target": decision["target"],

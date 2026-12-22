@@ -24,7 +24,7 @@ export function useConfig() {
   async function save(values: LlmConfig) {
     setSaving(true);
     try {
-      const response = await api<Pick<ConfigResponse, 'config' | 'has_api_key'>>('/api/config', {
+      const response = await api<Pick<ConfigResponse, 'config' | 'has_api_key' | 'has_jev_api_key'>>('/api/config', {
         method: 'PUT',
         body: JSON.stringify(values),
       });

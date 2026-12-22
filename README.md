@@ -32,10 +32,11 @@ docker compose up -d --build
 
 ## Jev Ultrafast 执行引擎
 
-在 **「⚙ 模型配置」** 中把 **执行引擎** 切到 **Jev Ultrafast（TypeSafe，快速执行）**，填写 [TypeSafe](https://typesafe.ai) 的 API Key，模型默认 `jev-latest`。切换后：
+在 **「⚙ 模型配置」** 中把 **执行引擎** 切到 **Jev Ultrafast（TypeSafe，快速执行）**，填写 [TypeSafe](https://typesafe.ai) 的 API Key（模型默认 `jev-latest`），并配置下方的 **文本模型**。切换后：
 
 - 每个 YAML 的自然语言步骤会作为一个独立任务交给 Jev，在当前标签页内执行；`goto`、`wait`、`pause` 仍由 Studio 直接处理。
-- YAML 变量会作为候选输入传给 Jev，由 Jev 决定是否填写以及填写到哪个字段。
+- 如果当前标签页是空白页，且指令以 `打开 https://example.com` 这类明确的单网址导航开头，Studio 会先打开该网址，再把原指令交给 Jev。需要在非空白页上明确跳转，或只想打开页面、不调用模型时，使用 `goto`。
+- YAML 变量会作为候选输入传给 Jev，由 Jev 决定是否填写以及填写到哪个字段；没有可用的变量时，Jev 会调用文本模型生成输入框内容。
 - 单步最大动作数可配置（默认 20，范围 1–200）；Jev 步骤执行期间不支持中途暂停，暂停/停止会在步骤之间生效。
 - Jev 需要通过 Chrome 远程调试端口连接浏览器，容器内默认使用 `9222`（与 Studio 的 Chromium 共用）。
 
