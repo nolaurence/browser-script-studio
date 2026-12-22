@@ -16,6 +16,8 @@ export default function Studio() {
   const { runner, connected, starting, start, control, clearLogs } = useRunner();
   const [resetBeforeRun, setResetBeforeRun] = useState(false);
   const canRun = connected && runner.status === 'idle' && !starting && !!scripts.parsed && !scripts.parsing;
+  const engine = settings.config?.engine || 'browser_use';
+  const configReady = engine === 'jev' ? settings.hasJevApiKey : settings.hasApiKey;
 
   async function run(startStep = 0, endStep: number | null = null, reset = false) {
     try {
@@ -41,7 +43,7 @@ export default function Studio() {
         connected={connected}
         canRun={canRun}
         starting={starting}
-        hasApiKey={settings.hasApiKey}
+        hasApiKey={configReady}
         onConfigure={() => settings.setOpen(true)}
         onRun={() => run(0, null, resetBeforeRun)}
         onControl={control}
@@ -72,6 +74,7 @@ export default function Studio() {
         open={settings.open}
         config={settings.config}
         hasApiKey={settings.hasApiKey}
+        hasJevApiKey={settings.hasJevApiKey}
         defaults={settings.defaults}
         saving={settings.saving}
         onCancel={() => settings.setOpen(false)}

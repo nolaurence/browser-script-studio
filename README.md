@@ -11,6 +11,7 @@
   - 右侧：同屏内嵌实时浏览器画面（同源反代 noVNC，自动免密连接），支持随时暂停并在画面中直接手动登录/过验证码后继续。
   - 底部：WebSocket 实时流式日志、步骤结果汇总（一键复制）、运行历史记录。
 - **多厂商模型持久化配置**：内置 OpenAI / 兼容中转站、DeepSeek（自动关闭 Vision）、Anthropic Claude、Google Gemini、阿里百炼、硅基流动、Moonshot、Ollama、Azure OpenAI。
+- **双执行引擎**：默认使用 Browser Use + 大模型；可在模型配置中切换为 Jev Ultrafast（TypeSafe），把每个 AI 步骤交给 Jev 在当前标签页内快速执行。
 - **深色和浅色模式**。两种模式都采用 Ant Design 默认主题色。首次打开跟随系统，点击右上角的太阳或月亮图标切换，偏好保存在当前浏览器，并在同源标签页间同步。切换不会重载编辑器或实时浏览器，远端网站保持自己的配色。
 
 ## 快速启动（Docker Compose）
@@ -29,6 +30,17 @@ docker compose up -d --build
 
 首次打开点击右上角 **「⚙ 模型配置」** 填写你的大模型 API Key 即可使用（配置和脚本均持久化保存在 `./data` 目录）。
 
+## Jev Ultrafast 执行引擎
+
+在 **「⚙ 模型配置」** 中把 **执行引擎** 切到 **Jev Ultrafast（TypeSafe，快速执行）**，填写 [TypeSafe](https://typesafe.ai) 的 API Key，模型默认 `jev-latest`。切换后：
+
+- 每个 YAML 的自然语言步骤会作为一个独立任务交给 Jev，在当前标签页内执行；`goto`、`wait`、`pause` 仍由 Studio 直接处理。
+- YAML 变量会作为候选输入传给 Jev，由 Jev 决定是否填写以及填写到哪个字段。
+- 单步最大动作数可配置（默认 20，范围 1–200）；Jev 步骤执行期间不支持中途暂停，暂停/停止会在步骤之间生效。
+- Jev 需要通过 Chrome 远程调试端口连接浏览器，容器内默认使用 `9222`（与 Studio 的 Chromium 共用）。
+
+Jev 运行时以 MIT 许可 vendor 在 `app/jev_ultrafast/`，来源与版权信息见 `app/jev_ultrafast/NOTICE` 和 `LICENSE`。
+
 ## 网站验证与浏览器会话
 
 脚本跳转和 AI 操作时，工作台检查主页面的 [Cloudflare 验证响应头](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/) 和验证页特征。普通网页里的嵌入式验证组件不会单独触发接管。
@@ -39,7 +51,7 @@ docker compose up -d --build
 
 同一实例的脚本共用浏览器上下文。**刷新画面**只重连 noVNC，**重启浏览器**会关闭标签页并从 `./data/browser/cookies.json` 恢复 Cookie。需要全新会话时，在重启按钮旁的菜单选择「清空会话并重启」，或开启「运行前重置浏览器」后运行全部。单步和续跑会沿用当前会话。
 
-Cookie 文件和模型配置包含敏感信息，请限制数据目录和工作台的访问权限，避免将服务端口直接暴露到公网。API Key 只保存在服务器的 `./data/config.json` 中，接口不会将其回传给浏览器；修改其他配置时留空即可保留已保存的 Key，需要删除时勾选「清除已保存的 API Key」。网站可能因为 Cookie 过期、网络变化或其他登录条件而再次要求验证。
+Cookie 文件和模型配置包含敏感信息，请限制数据目录和工作台的访问权限，避免将服务端口直接暴露到公网。API Key 与 Jev API Key 只保存在服务器的 `./data/config.json` 中，接口不会将其回传给浏览器；修改其他配置时留空即可保留已保存的 Key，需要删除时勾选对应的「清除已保存的 API Key」。网站可能因为 Cookie 过期、网络变化或其他登录条件而再次要求验证。
 
 实现参考项目锁定版本的 [Browser Use 浏览器配置](https://github.com/browser-use/browser-use/blob/0.1.48/docs/customize/browser-settings.mdx)、[生命周期钩子](https://github.com/browser-use/browser-use/blob/0.1.48/docs/customize/hooks.mdx)、[自定义动作](https://github.com/browser-use/browser-use/blob/0.1.48/docs/customize/custom-functions.mdx) 和 [Agent 上下文复用](https://github.com/browser-use/browser-use/blob/0.1.48/docs/customize/agent-settings.mdx)。
 

@@ -80,11 +80,16 @@ class RestartRequest(BaseModel):
 
 
 class ConfigRequest(BaseModel):
+    engine: str = "browser_use"
     provider: str = "openai"
     model_name: str = "gpt-4o"
     base_url: str = ""
     api_key: str = ""
     clear_api_key: bool = False
+    jev_api_key: str = ""
+    clear_jev_api_key: bool = False
+    jev_model: str = "jev-latest"
+    jev_max_actions: int = 20
     temperature: float = 0.0
     use_vision: bool = True
     default_max_steps: int = 15
@@ -118,6 +123,7 @@ async def api_get_config() -> Dict[str, Any]:
     return {
         "config": public_config(cfg),
         "has_api_key": bool(cfg.get("api_key")) or cfg.get("provider") == "ollama",
+        "has_jev_api_key": bool(cfg.get("jev_api_key")),
         "defaults": {
             "endpoints": DEFAULT_ENDPOINTS,
             "models": DEFAULT_MODELS,
@@ -128,10 +134,11 @@ async def api_get_config() -> Dict[str, Any]:
 
 @app.put("/api/config")
 async def api_save_config(req: ConfigRequest) -> Dict[str, Any]:
-    saved = update_config(req.model_dump())
+    saved = update_config(req.model_dump(exclude_unset=True))
     return {
         "config": public_config(saved),
         "has_api_key": bool(saved.get("api_key")) or saved.get("provider") == "ollama",
+        "has_jev_api_key": bool(saved.get("jev_api_key")),
     }
 
 

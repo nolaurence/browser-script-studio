@@ -46,6 +46,7 @@ export function useConfig() {
     config: settings?.config ?? null,
     defaults: settings?.defaults ?? { endpoints: {}, models: {} },
     hasApiKey: settings?.has_api_key ?? false,
+    hasJevApiKey: settings?.has_jev_api_key ?? false,
     vncUrl: settings ? buildVncUrl(settings.vnc_password) : null,
   };
 }

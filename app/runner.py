@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import time
 import traceback
 import uuid
@@ -15,6 +16,9 @@ from .llm_factory import build_llm
 from .storage import DATA_DIR, load_config, save_run_record
 from .verification import ChallengeDetector
 from .yaml_parser import ParsedScript, ParsedStep, parse_yaml_script
+
+
+CHROME_CDP_PORT = int(os.getenv("CHROME_CDP_PORT", "9222"))
 
 
 class ScriptRunner:
@@ -123,7 +127,7 @@ class ScriptRunner:
             browser_cfg = BrowserConfig(
                 headless=False,
                 disable_security=False,
-                chrome_remote_debugging_port=9222,
+                chrome_remote_debugging_port=CHROME_CDP_PORT,
                 extra_browser_args=[
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
@@ -249,10 +253,16 @@ class ScriptRunner:
         selected = parsed.steps[start_step : end_step + 1]
         needs_llm = any(s.kind == "prompt" and not s.disabled for s in selected)
         cfg = load_config()
+        engine = (cfg.get("engine") or "browser_use").strip()
+        if engine not in {"browser_use", "jev"}:
+            engine = "browser_use"
+        cfg["engine"] = engine
         llm = None
         effective_use_vision = bool(cfg.get("use_vision", True))
-        if needs_llm:
+        if needs_llm and engine == "browser_use":
             llm, effective_use_vision = build_llm(cfg)
+        elif needs_llm and engine == "jev" and not (cfg.get("jev_api_key") or "").strip():
+            raise ValueError("Jev Ultrafast 需要先在模型配置中填写 TypeSafe API Key")
 
         run_id = uuid.uuid4().hex[:12]
         self._stop_requested = False
@@ -446,6 +456,7 @@ class ScriptRunner:
                         cfg=cfg,
                         completed_summaries=completed_summaries,
                         step_state=st,
+                        variables=parsed.variables,
                     )
                     await self._wait_if_paused()
 
@@ -526,6 +537,92 @@ class ScriptRunner:
                 }
             )
 
+    async def _run_jev_step(
+        self,
+        step: ParsedStep,
+        ctx: BrowserContext,
+        cfg: Dict[str, Any],
+        variables: Dict[str, Any],
+        step_state: Dict[str, Any],
+    ) -> str:
+        """Run one prompt step through Jev Ultrafast on the current tab."""
+        page = await ctx.get_current_page()
+        target_id = await self._page_target_id(page)
+        inputs = [
+            {"value": str(value), "purpose": f"变量 {name}"}
+            for name, value in variables.items()
+            if str(value).strip()
+        ]
+        try:
+            max_actions = int(cfg.get("jev_max_actions") or 20)
+        except (TypeError, ValueError):
+            max_actions = 20
+        max_actions = max(1, min(200, max_actions))
+        await self.emit_log(
+            "info",
+            f"使用 Jev Ultrafast 执行本步（最多 {max_actions} 个动作）",
+            step.index,
+        )
+
+        result = await asyncio.to_thread(
+            self._jev_run_task, cfg, target_id, step.prompt, inputs, max_actions
+        )
+        if result.get("status") != "done":
+            reason = result.get("reason") or "Jev 未完成此步骤"
+            raise RuntimeError(reason)
+
+        actions = result.get("actions") or []
+        step_state["actions_count"] = int(result.get("action_count") or len(actions))
+        for index, action in enumerate(actions, 1):
+            description = action.get("action") or action.get("kind") or ""
+            step_state["thoughts"].append(
+                {
+                    "substep": index,
+                    "url": action.get("url", ""),
+                    "goal": "",
+                    "eval": "",
+                    "actions": [description] if description else [],
+                }
+            )
+        page_info = result.get("page") or {}
+        url_after = page_info.get("url") or ""
+        if url_after:
+            self.state["current_url"] = url_after
+        text = (page_info.get("text") or "").strip()
+        return text[:1000] if text else f"Jev 已完成 {step_state['actions_count']} 个动作"
+
+    def _jev_run_task(
+        self,
+        cfg: Dict[str, Any],
+        target_id: str,
+        goal: str,
+        inputs: List[Dict[str, str]],
+        max_actions: int,
+    ) -> Dict[str, Any]:
+        self._configure_jev_env(cfg)
+        # Import lazily: browser-harness reads BU_NAME at import time.
+        from .jev_ultrafast.runner import run_task
+
+        return run_task(None, goal, target_id=target_id, inputs=inputs, max_actions=max_actions)
+
+    def _configure_jev_env(self, cfg: Dict[str, Any]) -> None:
+        # browser-harness resolves the DevTools WebSocket from this HTTP endpoint
+        # when its daemon starts, so it survives Chromium restarts.
+        os.environ["BU_NAME"] = "studio"
+        os.environ["BU_CDP_URL"] = f"http://127.0.0.1:{CHROME_CDP_PORT}"
+        os.environ["BH_RECORD"] = "0"
+        os.environ["BH_TAB_MARKER"] = "0"
+        os.environ["TYPESAFE_API_KEY"] = (cfg.get("jev_api_key") or "").strip()
+        os.environ["TYPESAFE_MODEL"] = (cfg.get("jev_model") or "jev-latest").strip()
+
+    async def _page_target_id(self, page: Page) -> str:
+        session = await page.context.new_cdp_session(page)
+        try:
+            info = await session.send("Target.getTargetInfo")
+            return info["targetInfo"]["targetId"]
+        finally:
+            await session.detach()
+
     async def _run_single_step(
         self,
         step: ParsedStep,
@@ -536,6 +633,7 @@ class ScriptRunner:
         cfg: Dict[str, Any],
         completed_summaries: List[str],
         step_state: Dict[str, Any],
+        variables: Optional[Dict[str, Any]] = None,
     ) -> str:
         if step.kind == "goto":
             page = await ctx.get_current_page()
@@ -570,6 +668,15 @@ class ScriptRunner:
         if step.kind == "pause":
             await self._wait_for_human(step.prompt)
             return "人工接管已完成，已继续执行"
+
+        if (cfg.get("engine") or "browser_use") == "jev":
+            return await self._run_jev_step(
+                step=step,
+                ctx=ctx,
+                cfg=cfg,
+                variables=variables or {},
+                step_state=step_state,
+            )
 
         # Default: AI prompt step powered by browser-use Agent sharing the persistent browser & context
         # Agent construction itself can invoke the model to verify its API key.

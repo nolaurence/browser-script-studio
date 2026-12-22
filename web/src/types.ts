@@ -74,11 +74,16 @@ export interface RunnerState {
 }
 
 export interface LlmConfig {
+  engine: string;
   provider: string;
   model_name: string;
   base_url: string;
   api_key: string;
   clear_api_key?: boolean;
+  jev_api_key: string;
+  clear_jev_api_key?: boolean;
+  jev_model: string;
+  jev_max_actions: number;
   temperature: number;
   use_vision: boolean;
   default_max_steps?: number;
@@ -88,6 +93,7 @@ export interface LlmConfig {
 export interface ConfigResponse {
   config: LlmConfig;
   has_api_key: boolean;
+  has_jev_api_key: boolean;
   defaults: {
     endpoints: Record<string, string>;
     models: Record<string, string>;
