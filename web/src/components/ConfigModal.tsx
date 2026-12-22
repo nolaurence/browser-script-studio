@@ -1,5 +1,5 @@
 import React, { useEffect } from 'react';
-import { Col, Form, Input, InputNumber, Modal, Row, Select, Switch, Typography } from 'antd';
+import { Checkbox, Col, Form, Input, InputNumber, Modal, Row, Select, Switch, Typography } from 'antd';
 import type { LlmConfig } from '../types';
 
 const { Text } = Typography;
@@ -26,6 +26,7 @@ const TOOL_METHOD_OPTIONS = [
 interface ConfigModalProps {
   open: boolean;
   config: LlmConfig | null;
+  hasApiKey: boolean;
   defaults: { endpoints: Record<string, string>; models: Record<string, string> };
   saving: boolean;
   onCancel: () => void;
@@ -35,6 +36,7 @@ interface ConfigModalProps {
 export const ConfigModal: React.FC<ConfigModalProps> = ({
   open,
   config,
+  hasApiKey,
   defaults,
   saving,
   onCancel,
@@ -48,7 +50,8 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
         provider: config.provider || 'openai',
         model_name: config.model_name || '',
         base_url: config.base_url || '',
-        api_key: config.api_key || '',
+        api_key: '',
+        clear_api_key: false,
         temperature: config.temperature ?? 0,
         tool_calling_method: config.tool_calling_method || 'auto',
         use_vision: config.use_vision !== false,
@@ -105,10 +108,23 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
         <Form.Item
           label="API Key"
           name="api_key"
-          extra="保存在服务器本地 /app/data/config.json，刷新页面无需重填"
+          extra={
+            hasApiKey
+              ? '已保存的 Key 出于安全考虑不会回显；留空表示保持不变'
+              : '保存在服务器本地 /app/data/config.json，保存后不会回显'
+          }
         >
-          <Input.Password placeholder="sk-..." autoComplete="off" />
+          <Input.Password
+            placeholder={hasApiKey ? '已保存（不回显）' : 'sk-...'}
+            autoComplete="new-password"
+          />
         </Form.Item>
+
+        {hasApiKey && (
+          <Form.Item name="clear_api_key" valuePropName="checked" style={{ marginTop: -8 }}>
+            <Checkbox>清除已保存的 API Key</Checkbox>
+          </Form.Item>
+        )}
 
         <Row gutter={12}>
           <Col span={12}>

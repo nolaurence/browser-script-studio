@@ -99,6 +99,33 @@ def load_config() -> Dict[str, Any]:
         return dict(DEFAULT_CONFIG)
 
 
+def public_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of the config that is safe to send to the browser.
+
+    The API key must never leave the server: the UI only needs to know
+    whether one is stored, which is exposed separately as ``has_api_key``.
+    """
+    return {**cfg, "api_key": ""}
+
+
+def update_config(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Persist a config update without accidentally dropping the stored key.
+
+    An empty ``api_key`` means "keep the existing key"; set ``clear_api_key``
+    to remove it. A non-empty key always wins and replaces the stored one.
+    """
+    incoming = dict(payload)
+    clear_api_key = bool(incoming.pop("clear_api_key", False))
+    new_key = (incoming.get("api_key") or "").strip()
+    if new_key:
+        incoming["api_key"] = new_key
+    elif clear_api_key:
+        incoming["api_key"] = ""
+    else:
+        incoming["api_key"] = load_config().get("api_key", "")
+    return save_config(incoming)
+
+
 def save_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     merged = dict(DEFAULT_CONFIG)

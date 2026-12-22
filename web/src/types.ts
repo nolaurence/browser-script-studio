@@ -78,6 +78,7 @@ export interface LlmConfig {
   model_name: string;
   base_url: string;
   api_key: string;
+  clear_api_key?: boolean;
   temperature: number;
   use_vision: boolean;
   default_max_steps?: number;

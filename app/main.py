@@ -21,8 +21,9 @@ from .storage import (
     list_runs,
     list_scripts,
     load_config,
-    save_config,
+    public_config,
     save_script,
+    update_config,
 )
 from .yaml_parser import parse_yaml_script
 
@@ -83,6 +84,7 @@ class ConfigRequest(BaseModel):
     model_name: str = "gpt-4o"
     base_url: str = ""
     api_key: str = ""
+    clear_api_key: bool = False
     temperature: float = 0.0
     use_vision: bool = True
     default_max_steps: int = 15
@@ -114,7 +116,7 @@ async def get_state() -> Dict[str, Any]:
 async def api_get_config() -> Dict[str, Any]:
     cfg = load_config()
     return {
-        "config": cfg,
+        "config": public_config(cfg),
         "has_api_key": bool(cfg.get("api_key")) or cfg.get("provider") == "ollama",
         "defaults": {
             "endpoints": DEFAULT_ENDPOINTS,
@@ -126,9 +128,9 @@ async def api_get_config() -> Dict[str, Any]:
 
 @app.put("/api/config")
 async def api_save_config(req: ConfigRequest) -> Dict[str, Any]:
-    saved = save_config(req.model_dump())
+    saved = update_config(req.model_dump())
     return {
-        "config": saved,
+        "config": public_config(saved),
         "has_api_key": bool(saved.get("api_key")) or saved.get("provider") == "ollama",
     }
 

@@ -71,6 +71,7 @@ export default function Studio() {
       <ConfigModal
         open={settings.open}
         config={settings.config}
+        hasApiKey={settings.hasApiKey}
         defaults={settings.defaults}
         saving={settings.saving}
         onCancel={() => settings.setOpen(false)}

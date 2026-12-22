@@ -39,7 +39,7 @@ docker compose up -d --build
 
 同一实例的脚本共用浏览器上下文。**刷新画面**只重连 noVNC，**重启浏览器**会关闭标签页并从 `./data/browser/cookies.json` 恢复 Cookie。需要全新会话时，在重启按钮旁的菜单选择「清空会话并重启」，或开启「运行前重置浏览器」后运行全部。单步和续跑会沿用当前会话。
 
-Cookie 文件和模型配置包含敏感信息，请限制数据目录和工作台的访问权限，避免将服务端口直接暴露到公网。网站可能因为 Cookie 过期、网络变化或其他登录条件而再次要求验证。
+Cookie 文件和模型配置包含敏感信息，请限制数据目录和工作台的访问权限，避免将服务端口直接暴露到公网。API Key 只保存在服务器的 `./data/config.json` 中，接口不会将其回传给浏览器；修改其他配置时留空即可保留已保存的 Key，需要删除时勾选「清除已保存的 API Key」。网站可能因为 Cookie 过期、网络变化或其他登录条件而再次要求验证。
 
 实现参考项目锁定版本的 [Browser Use 浏览器配置](https://github.com/browser-use/browser-use/blob/0.1.48/docs/customize/browser-settings.mdx)、[生命周期钩子](https://github.com/browser-use/browser-use/blob/0.1.48/docs/customize/hooks.mdx)、[自定义动作](https://github.com/browser-use/browser-use/blob/0.1.48/docs/customize/custom-functions.mdx) 和 [Agent 上下文复用](https://github.com/browser-use/browser-use/blob/0.1.48/docs/customize/agent-settings.mdx)。
 
