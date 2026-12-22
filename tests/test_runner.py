@@ -12,6 +12,7 @@ from playwright.async_api import Route
 
 from tests.helpers import headless_config
 from app.runner import ScriptRunner, _jev_start_url
+from app.verification import ChallengeDetector
 
 
 class JevStartUrlTests(unittest.TestCase):
@@ -71,6 +72,47 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             body = "<title>Just a moment...</title><h1>Performing security verification</h1>"
         if url.endswith("/login"):
             body = '<title>Login</title><iframe src="/check"></iframe>'
+        if url.endswith("/interactive"):
+            headers["cf-mitigated"] = "challenge"
+            body = """
+                <title>Just a moment...</title>
+                <h1>Performing security verification</h1>
+                <iframe src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/if/ov2"></iframe>
+                <script>
+                  addEventListener('message', (event) => {
+                    if (event.data === 'verified') location.href = 'https://studio.test/target';
+                  });
+                </script>
+            """
+        if url.endswith("/interactive-closed"):
+            headers["cf-mitigated"] = "challenge"
+            body = """
+                <title>Just a moment...</title>
+                <h1>Performing security verification</h1>
+                <iframe style="border: 0; width: 300px; height: 65px"
+                  src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/if/closed"></iframe>
+                <script>
+                  addEventListener('message', (event) => {
+                    if (event.data === 'verified') {
+                      document.title = 'Target';
+                      document.body.innerHTML = '<p>Ready</p>';
+                    }
+                  });
+                </script>
+            """
+        if url.endswith("/verifying"):
+            headers["cf-mitigated"] = "challenge"
+            body = """
+                <title>Just a moment...</title>
+                <iframe style="border: 0; width: 300px; height: 65px"
+                  src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/if/verifying"></iframe>
+                <script>
+                  window.verificationClicks = 0;
+                  addEventListener('message', (event) => {
+                    if (event.data === 'clicked') window.verificationClicks += 1;
+                  });
+                </script>
+            """
         await route.fulfill(status=403 if "cf-mitigated" in headers else 200, headers=headers, body=body)
 
     async def finish(self):
@@ -129,6 +171,101 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("https://studio.test/check", self.visits)
         await self.page.set_content("<title>Just a moment...</title><p>Normal page</p>")
         self.assertFalse(await self.runner._challenges.is_challenge(self.page))
+
+    async def test_interactive_challenge_is_confirmed_automatically(self):
+        async def serve_widget(route: Route):
+            await route.fulfill(
+                content_type="text/html",
+                body="""
+                    <label>
+                      <input type="checkbox" id="cb"
+                        onclick="parent.postMessage('verified', '*')">
+                      Verify you are human
+                    </label>
+                """,
+            )
+
+        await self.page.context.route("https://challenges.cloudflare.com/**", serve_widget)
+        self.runner.verification_grace_seconds = 8
+        await self.runner.start_run("- goto: https://studio.test/interactive\n- wait: 0.1")
+        steps = await self.finish()
+        self.assertEqual([step["status"] for step in steps], ["success", "success"])
+        self.assertIn("Target", steps[0]["result"])
+        self.assertEqual(steps[0]["url_after"], "https://studio.test/target")
+        self.assertFalse(self.runner.get_snapshot()["verification_required"])
+        self.assertTrue(any("已点击 Cloudflare 验证确认框" in log["message"] for log in self.runner.state["logs"]))
+
+    async def test_closed_shadow_challenge_is_clicked_automatically(self):
+        async def serve_closed_widget(route: Route):
+            await route.fulfill(
+                content_type="text/html",
+                body="""
+                    <style>body { margin: 0; }</style>
+                    <div id="host"></div>
+                    <script>
+                      const root = document.getElementById('host').attachShadow({ mode: 'closed' });
+                      root.innerHTML = `
+                        <label style="display: inline-flex; gap: 8px; padding: 20px">
+                          <input type="checkbox" aria-label="Verify you are human">
+                          <span style="display: block; width: 24px; height: 24px; border: 2px solid #333"></span>
+                          <span>Verify you are human</span>
+                        </label>
+                      `;
+                      root.querySelector('input').addEventListener('click', () => {
+                        parent.postMessage('verified', '*');
+                      });
+                    </script>
+                """,
+            )
+
+        await self.page.context.route("https://challenges.cloudflare.com/**/closed", serve_closed_widget)
+        self.runner.verification_grace_seconds = 8
+        await self.runner.start_run("- goto: https://studio.test/interactive-closed\n- wait: 0.1")
+        steps = await self.finish()
+        self.assertEqual([step["status"] for step in steps], ["success", "success"])
+        self.assertIn("Target", steps[0]["result"])
+        self.assertEqual(steps[0]["url_after"], "https://studio.test/interactive-closed")
+
+    async def test_verifying_challenge_is_not_clicked_again(self):
+        async def serve_verifying_widget(route: Route):
+            await route.fulfill(
+                content_type="text/html",
+                body="""
+                    <style>body { margin: 0; }</style>
+                    <div id="host"></div>
+                    <script>
+                      const root = document.getElementById('host').attachShadow({ mode: 'closed' });
+                      root.innerHTML = `
+                        <label style="display: inline-flex; gap: 8px; padding: 20px">
+                          <input type="checkbox" aria-label="Verify you are human">
+                          <span style="display: block; width: 24px; height: 24px; border: 2px solid #333"></span>
+                          <span class="label-text">Verify you are human</span>
+                        </label>
+                      `;
+                      root.querySelector('input').addEventListener('click', (event) => {
+                        event.preventDefault();
+                        root.querySelector('.label-text').textContent = 'Verifying...';
+                        parent.postMessage('clicked', '*');
+                      });
+                    </script>
+                """,
+            )
+
+        await self.page.context.route("https://challenges.cloudflare.com/**/verifying", serve_verifying_widget)
+        detector = ChallengeDetector()
+        detector.AUTO_CLICK_COOLDOWN = 0
+        detector.FRAME_SCAN_INTERVAL = 0
+        await self.page.goto("https://studio.test/verifying", wait_until="domcontentloaded")
+        async with asyncio.timeout(5):
+            while not await detector.try_interactive(self.page):
+                await asyncio.sleep(0.05)
+            while await self.page.evaluate("window.verificationClicks") < 1:
+                await asyncio.sleep(0.05)
+
+        self.assertFalse(await detector.try_interactive(self.page))
+        await asyncio.sleep(0.2)
+        self.assertEqual(await self.page.evaluate("window.verificationClicks"), 1)
+        self.assertEqual(detector._click_counts.get(self.page), 1)
 
     async def simulate_stalled_challenge(self):
         release = asyncio.Event()

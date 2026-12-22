@@ -13,6 +13,7 @@ from browser_use.browser.context import BrowserContext, BrowserContextConfig
 from browser_use.controller.views import GoToUrlAction
 from fastapi import WebSocket
 from langchain_core.messages import HumanMessage, SystemMessage
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError
 
 from .llm_factory import DEFAULT_ENDPOINTS, DEFAULT_MODELS, build_llm
@@ -65,7 +66,8 @@ def _llm_response_text(response: Any) -> str:
 
 class ScriptRunner:
     # Give automatic checks a moment to redirect before asking for human input.
-    verification_grace_seconds = 4.0
+    verification_grace_seconds = 10.0
+    verification_click_grace_seconds = 12.0
 
     def __init__(self) -> None:
         self._clients: Set[WebSocket] = set()
@@ -238,8 +240,16 @@ class ScriptRunner:
         # A stalled verification script can prevent DOMContentLoaded indefinitely.
         # Inspect the main document as soon as its response is committed.
         await page.goto(url, wait_until="commit", timeout=timeout)
-        if not await self._challenges.is_challenge(page):
+        if not await self._is_challenged(page):
             await page.wait_for_load_state("domcontentloaded", timeout=timeout)
+
+    async def _is_challenged(self, page: Page) -> bool:
+        try:
+            return await self._challenges.is_challenge(page)
+        except PlaywrightError:
+            if page.is_closed():
+                raise RuntimeError("浏览器标签页已关闭，请重新打开目标页面")
+            return False
 
     def _agent_controller(self) -> Controller:
         controller = Controller()
@@ -265,7 +275,7 @@ class ScriptRunner:
         await self._navigate(page, url, timeout=30000)
         self.state["current_url"] = page.url or url
         await self.emit_log("info", f"浏览器已打开：{self.state['current_url']}")
-        if await self._challenges.is_challenge(page):
+        if await self._is_challenged(page):
             await self.emit_log("warn", "检测到 Cloudflare 验证，请直接在实时浏览器中完成验证，无需刷新页面。")
         await self.broadcast_state()
         return self.state["current_url"]
@@ -424,18 +434,47 @@ class ScriptRunner:
         await self._wait_if_paused()
 
     async def _check_verification(self, page: Page) -> bool:
-        """Block this workflow on the current tab. Never click or reload a challenge."""
-        if self._stop_requested or not await self._challenges.is_challenge(page):
+        """Try the visible confirmation control, then fall back to human handoff."""
+        if self._stop_requested or not await self._is_challenged(page):
             return False
         self.state["current_url"] = page.url
-        await self.emit_log("info", "检测到 Cloudflare 安全验证，正在等待页面跳转…", self.state["current_step"])
+        await self.emit_log("info", "检测到 Cloudflare 安全验证，正在尝试自动处理…", self.state["current_step"])
         await self.broadcast_state()
         deadline = time.monotonic() + self.verification_grace_seconds
+        final_deadline = deadline + (
+            self.verification_click_grace_seconds * ChallengeDetector.MAX_AUTO_CLICKS
+        )
+        announced_click = False
         while not self._stop_requested and time.monotonic() < deadline:
-            await asyncio.sleep(0.25)
             if await self._challenges.has_cleared(page, timeout=250):
                 self.state["current_url"] = page.url
+                if self._context is not None:
+                    await self._context.save_cookies()
+                await self.emit_log(
+                    "success", "Cloudflare 验证已通过，继续执行。", self.state["current_step"]
+                )
                 return True
+            if await self._challenges.try_interactive(page):
+                deadline = min(
+                    final_deadline,
+                    max(deadline, time.monotonic() + self.verification_click_grace_seconds),
+                )
+                if not announced_click:
+                    announced_click = True
+                    await self.emit_log(
+                        "info",
+                        "已点击 Cloudflare 验证确认框，等待页面放行…",
+                        self.state["current_step"],
+                    )
+                else:
+                    await self.emit_log(
+                        "info",
+                        "Cloudflare 验证页面已刷新，正在重试确认…",
+                        self.state["current_step"],
+                    )
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(min(0.25, remaining))
         await self._wait_for_human("请在下方浏览器中完成 Cloudflare 验证，等目标网页打开后再继续。", page)
         if not self._stop_requested and self._context:
             await self._context.save_cookies()
@@ -725,7 +764,7 @@ class ScriptRunner:
         if step.kind == "goto":
             page = await ctx.get_current_page()
             await self._navigate(page, step.url, timeout=45000)
-            if not await self._challenges.is_challenge(page):
+            if not await self._is_challenged(page):
                 try:
                     await page.wait_for_load_state("networkidle", timeout=2500)
                 except PlaywrightTimeoutError:
